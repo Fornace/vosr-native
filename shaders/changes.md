@@ -145,9 +145,15 @@ which is 9% of the pipeline.
   store, two read-modify-writes and one store; `tmp` aliases `sp`; `sacc` not zeroed. Grid, thread
   count and `KArgsVaeAttn` unchanged.
 
-`src/gpu.mm`, `src/gpu.h`, `src/pipeline.mm`
+`src/gpu.mm`, `src/gpu.h`
 
-* opt-in `VOSR_PROFILE` per-dispatch GPU timer plus stage labels (see above).
+* opt-in `VOSR_PROFILE` per-dispatch GPU timer plus stage labels (see above); `src/pipeline.mm`
+  only gained the stage labels and the dump call.
+
+Disclosure: this working tree is shared with other lanes. Commit b4b17f0 also carried that lane's
+in-flight `src/pipeline.mm` image IO work (8 bit grid quantisation, 24 bpp PNG path) because it was
+already in the file when the profile-label edits were staged. It builds and passes the parity taps
+listed above, and it is left in place rather than reverted.
 
 ## Verification
 
