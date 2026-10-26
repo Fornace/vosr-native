@@ -140,25 +140,6 @@ Filter choice on the 24 bpp input at 4K: SUB 757, AVG 810, UP 825, PAETH 862, NO
 
 Wavelet stage, minimum over reps, GPU lock held: 15.4 -> 9.4 ms at 2K, 75.8 -> 37.4 ms at 4K.
 
-## Change 5 (`src/pipeline.mm`): a 1:1 resize is the identity, so it is not run
-
-At `upscale=1` the working resolution equals the input resolution, and a PIL-bicubic resample at
-1:1 is an identity mapping: the source coordinate of output pixel `p` is exactly `p`, so the
-16-tap kernel degenerates to the weights `[0, 0, 1, 0]`. The pass still swept the whole image
-(16 taps per output sample), uploaded it and read it back. `same_size` now skips the pass, the
-decoded pixels become the working image directly, and the wavelet stage uploads them once if it
-needs them device-resident. The pad path reuses the same buffer, and the resample still runs
-unchanged for `upscale >= 2`.
-
-| case, 3 interleaved pairs | stage | before | after | |
-|---|---|---|---|---|
-| 5056x3392, `upscale 1` | `resize` (decode + resample) | 544.7 ms | 279.5 ms | -49% |
-
-What is left in that stage is the ImageIO JPEG decode of a 17 Mpx image. Output is bit-identical,
-checked three ways: `shasum` of the PNG against the previous binary at 512x512, at 2048x2048
-(`upscale 2`, the resample branch) and at 320x320 (which takes the padding path), and the parity
-taps, where `lq_rgb` stays exact and `vae_enc_latent` stays 8.766e-04.
-
 ## End to end (interleaved pairs, GPU lock held, medians of the per-rep ratio)
 
 **The host-pipeline changes alone** (`eb2212f` vs `eb2212f` + `src/pipeline.mm` and the
@@ -213,6 +194,21 @@ pipeline and the DiT work of the other two agents.
 3. **`vDSP_vsdiv` for `round(k) / 255`** is not correctly rounded and shifted every 8-bit grid value
    by up to 1 ulp. The grid path uses the scalar division, the nofix path a correctly rounded
    table.
+
+4. **Skipping the identity resample at `upscale 1`.** A PIL-bicubic resample at 1:1 maps output
+   pixel `p` onto source pixel `p`, so the 16-tap kernel collapses to `[0, 0, 1, 0]`. Measured with
+   the min of 5 alternating runs at 5056x3392: `resize` 112.5 -> 92.1 ms, but `wavelet`
+   76.1 -> 107.0 ms, because the wavelet stage then has to upload the 206 MB working image that
+   the resample used to leave resident on the GPU. Net 188.6 -> 199.1 ms, so reverted. An earlier
+   comparison over 3 pairs claimed 544.7 -> 279.5 ms for this change; that was contention noise
+   from other work on the machine, not the change (the same window had the base binary's `save`
+   at 962 ms against its usual 705 ms).
+5. **A 256-entry table for `(float)k / 255.0f` in the image load.** In a hot micro-benchmark at
+   5056x3392 the division costs 77.8 ms against 10.2 ms for the table, but the real pass is a
+   206 MB `assign`, 206 MB of writes and 68 MB of reads, so it is memory bound: over repeated
+   in-app runs the division gives 25.4 / 10.4 / 27.1 / 52.7 ms and the table 32.5 / 22.7 ms,
+   indistinguishable, and both are inside the `resize` stage's 112 ms min. Reverted. Same lesson
+   as the norm kernel: a hot-buffer micro-benchmark does not reproduce a cold, page-faulting pass.
 
 ## Not done, and why
 

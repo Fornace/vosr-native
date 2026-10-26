@@ -359,36 +359,23 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         // ---- GPU PIL-bicubic resize of the LQ image to the working resolution ----
         dev.set_profile_label("resize");
         static gpu::Buf s_img, s_lq, s_lqpad;
-        // A 1:1 "resize" is the identity (the source coordinate of output pixel p is exactly p and
-        // the bicubic weights degenerate to [0, 0, 1, 0]), so at upscale 1 the decoded pixels are
-        // already the working image. Skipping the pass avoids a full 16-tap resample over the
-        // image plus the upload and the read-back: 0.3 s of the 4K pass at 5056x3392.
-        const bool same_size = (Ht == H0 && Wt == W0);
         gpu::Buf& g_img = ensure(s_img, sizeof(float) * (size_t)3 * H0 * W0);
-        std::vector<float> lq01;
-        gpu::Buf* work_gpu = nullptr; // working-resolution image on the GPU, kept when resampled
-        if (same_size) {
-            lq01 = std::move(src01);
-        } else {
-            gpu::Buf& g_lq01 = ensure(s_lq, sizeof(float) * (size_t)3 * Ht * Wt);
-            if (!g_img.ok() || !g_lq01.ok()) {
-                fprintf(stderr, "vosr: input buffers allocation failed\n");
-                return 1;
-            }
-            memcpy(g_img.p, src01.data(), sizeof(float) * (size_t)3 * H0 * W0);
-            dev.begin();
-            run_resize_rgb(dev, 3, H0, W0, Ht, Wt, g_img.p, g_lq01.p);
-            dev.commit();
-            lq01.resize((size_t)3 * Ht * Wt);
-            memcpy(lq01.data(), g_lq01.p, sizeof(float) * lq01.size());
-            work_gpu = &g_lq01;
+        gpu::Buf& g_lq01 = ensure(s_lq, sizeof(float) * (size_t)3 * Ht * Wt);
+        if (!g_img.ok() || !g_lq01.ok()) {
+            fprintf(stderr, "vosr: input buffers allocation failed\n");
+            return 1;
         }
+        memcpy(g_img.p, src01.data(), sizeof(float) * (size_t)3 * H0 * W0);
+        dev.begin();
+        run_resize_rgb(dev, 3, H0, W0, Ht, Wt, g_img.p, g_lq01.p);
+        dev.commit();
 
         int lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
         int lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
         const int lh0 = lh, lw0 = lw; // unpadded latent, defines the final output crop
 
         // ---- the DiT shaders implement the 64 latent px training tile only ----
+        gpu::Buf* lq_gpu = &g_lq01;
         if (lh < DIT_TILE_LATENT || lw < DIT_TILE_LATENT) {
             const int need_h = std::max(Ht, DIT_TILE_LATENT * AE_FACTOR);
             const int need_w = std::max(Wt, DIT_TILE_LATENT * AE_FACTOR);
@@ -397,21 +384,12 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
                 fprintf(stderr, "vosr: padded input allocation failed\n");
                 return 1;
             }
-            if (!work_gpu) { // the working image only exists on the host in the 1:1 path
-                gpu::Buf& g_src = ensure(s_img, sizeof(float) * (size_t)3 * Ht * Wt);
-                if (!g_src.ok()) {
-                    fprintf(stderr, "vosr: input buffers allocation failed\n");
-                    return 1;
-                }
-                memcpy(g_src.p, lq01.data(), sizeof(float) * lq01.size());
-                work_gpu = &g_src;
-            }
             dev.begin();
             // edge-clamp replicate: resize with the src and dst given the same extents is not
             // a crop, so grow by resampling the already resized image onto the padded canvas
-            run_resize_rgb(dev, 3, Ht, Wt, need_h, need_w, work_gpu->p, g_pad.p);
+            run_resize_rgb(dev, 3, Ht, Wt, need_h, need_w, g_lq01.p, g_pad.p);
             dev.commit();
-            work_gpu = &g_pad;
+            lq_gpu = &g_pad;
             fprintf(stderr,
                     "vosr: warning: latent %dx%d is below the %d px DiT tile; the working image "
                     "is padded to %dx%d and the output cropped back\n",
@@ -420,12 +398,12 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
             Wt = need_w;
             lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
             lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
-            lq01.assign((size_t)3 * Ht * Wt, 0.0f);
-            memcpy(lq01.data(), g_pad.p, sizeof(float) * lq01.size());
         }
         fprintf(stderr, "vosr: latent %dx%d (%d ch)\n", lw, lh, LAT_CH);
 
         const size_t lq_elems = (size_t)3 * Ht * Wt;
+        std::vector<float> lq01(lq_elems);
+        memcpy(lq01.data(), lq_gpu->p, sizeof(float) * lq_elems);
         std::vector<float> lq(lq_elems);
         const float lq_scale = 2.0f, lq_bias = -1.0f; // [0,1] -> [-1,1]
         vDSP_vsmsa(lq01.data(), 1, &lq_scale, &lq_bias, lq.data(), 1, lq_elems);
@@ -597,19 +575,10 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
             for (int c = 0; c < 3; ++c) quantise_to_8bit_grid(sr_rgb + (size_t)c * opix, opix);
             KArgsWavelet wv{3, Oh, Ow, 0};
             // the wavelet source is the working image itself unless it had to be resized
-            if (!work_gpu) { // 1:1 path: the working image is still host-side, upload it once
-                gpu::Buf& g_src = ensure(s_img, sizeof(float) * 3 * lq_elems);
-                if (!g_src.ok()) {
-                    fprintf(stderr, "vosr: wavelet buffers allocation failed\n");
-                    return 1;
-                }
-                memcpy(g_src.p, lq01.data(), sizeof(float) * lq_elems);
-                work_gpu = &g_src;
-            }
-            void* wsrc = work_gpu->p;
+            void* wsrc = lq_gpu->p;
             dev.begin();
             if (Wt != Ow || Ht != Oh) {
-                run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, work_gpu->p, g_wsrc.p);
+                run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, lq_gpu->p, g_wsrc.p);
                 wsrc = g_wsrc.p;
             }
             dev.dispatch("kernel_wavelet_blur_h", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv, sizeof(wv),
