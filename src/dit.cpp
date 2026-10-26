@@ -2,92 +2,55 @@
 // LightningDiT 1.4B (36 blocks, dim 1536, 24 heads) batched tiled step.
 //
 // Reference: /Users/ffrappo/works/reference/VOSR/models/lightningdit.py
-//   x = x_embedder(cat([lq_latent, z], 1))            PatchEmbed(32ch, patch 2)
+//   x = x_embedder(cat([lq_latent, z], 1))            PatchEmbed(32ch, patch 2) -> 1024 tokens
 //   c = t_embedder(t) ; c0 = t_block(c)                (SiLU + Linear -> 6 * 1536)
 //   per block b:  shift/scale/gate = scale_shift_table[b] + c0.reshape(6, 1536)
 //     x = x + gate_msa  * attn(modulate_adasin(norm1(x), shift_msa, scale_msa), rope)
-//     x = x + cross_attn(x, z_ca)                      (q_linear / k_linear+v_linear)
+//     x = x + cross_attn(x, z_ca)                      (q_linear / fused k+v linear)
 //     x = x + gate_mlp  * mlp (modulate_adasin(norm2(x), shift_mlp, scale_mlp))
 //   final_layer: shift, scale = adaLN_modulation(c).chunk(2)
 //                x = linear(norm_final(x) * (1 + scale) + shift)
-//   unpatchify -> (1, 16, side, side)
+//   unpatchify -> (1, 16, 64, 64); tiles are Gaussian blended into the latent canvas.
 //
-// modulate_adasin(x, shift, scale) = x * (1 + scale) + shift, so the fused
-// per-channel tensors are  f0 = norm_weight * (1 + scale),  f1 = shift.
+// modulate_adasin(x, shift, scale) = x * (1 + scale) + shift, so the fused per-channel
+// tensors are  f0 = norm_weight * (1 + scale),  f1 = shift.
 //
-// t_cur == 1.0 (single step inference) uses the packer precomputed t1_* tensors;
-// any other t is computed on the host from t_embedder / t_block / scale_shift_table.
+// t_cur == 1.0 (single step inference) uses the packer precomputed t1_* tensors; any other t
+// is built on the host from t_embedder / t_block / scale_shift_table / adaLN_modulation.
 //
-// Tile geometry: the DiT works on square latent tiles of side `lt_size`
-// (multiple of patch_size 2). Tokens per tile = (lt_size/2)^2, at most 1024
-// (lt_size = 64). The cross-attention conditioning z_ca always has 1024 tokens
-// per tile (DINOv2 on a 448x448 crop -> 32x32 patches).
+// Tile geometry: the shaders implement the 64-latent-pixel training tile only
+// (32x32 patches = 1024 tokens), which is also required for the cross-attention kernel
+// (it indexes q and kv rows with one token count).
 //
 // ===========================================================================
-// SHADER ABI (must match shaders/dit.metal)
+// SHADER ABI (shaders/dit_attn.metal + convrot_gemm.metal + vae_ops.metal)
 // ---------------------------------------------------------------------------
-// Params at [[buffer(0)]] when present, then buffers at [[buffer(1)]]...
-//
-// kernel_dit_x_embed
-//   params { int32 batch, tokens, dim, patch, in_ch, grid, lat_w, lat_h; }
-//   For tile i with rect rects[i] = {x0, y0, w, h} (latent coords, w = h = grid*patch):
-//     patchvec[j] = cat(lq[c][y0+py*patch+ky][x0+px*patch+kx],
-//                       z [c][y0+py*patch+ky][x0+px*patch+kx])
-//                   with j = ((c*patch) + ky)*patch + kx, c in [0, in_ch)
-//     out[i*tokens + py*grid + px][oc] = bias[oc] + sum_j W[oc][j] * patchvec[j]
-//   [1] lq f32 [in_ch][lat_h][lat_w]  [2] z f32 [in_ch][lat_h][lat_w]
-//   [3] rects int32 [batch][4]        [4] W f16 [dim][2*in_ch*patch*patch]
-//   [5] bias f32 [dim]                [6] out f32 [batch*tokens][dim]
-//   grid (ceil(dim/128), batch*tokens, 1) threads (128, 1, 1)
-//
-// kernel_dit_final_unpatchify
-//   params { int32 batch, tokens, dim, channels, patch, grid, pad0, pad1; }
-//   side = grid * patch
-//     out[b][c][(py*patch+pp)*side + (px*patch+qq)] =
-//         bias[(pp*patch+qq)*channels + c]
-//       + sum_k W[(pp*patch+qq)*channels + c][k] * x_mod[b*tokens + py*grid + px][k]
-//   [1] x_mod f32 [batch*tokens][dim]  [2] W f16 [patch*patch*channels][dim]
-//   [3] bias f32 [patch*patch*channels]  [4] out f32 [batch][channels][side][side]
-//   grid (ceil(batch*channels*side*side/256), 1, 1) threads (256, 1, 1)
-//
-// kernel_rms_mul_add_quantize_i8_convrot    params KArgsConvRotQuant {k, rows, row_stride, eps}
-//   h = x * rsqrt(mean_k(x^2) + eps) * f0 + f1, then convrot int8 quantize
-//   [1] x f32 [rows][k]  [2] f0 f32 [k]  [3] f1 f32 [k]
-//   [4] out_q int8 [rows][k]  [5] out_scale f32 [rows]
-//   grid (ceil(rows/4), 1, 1) threads (128, 1, 1)
-//
-// kernel_rms_mul_add_f32                     params KArgsConvRotQuant
-//   [1] x [2] f0 [3] f1 [4] out f32 [rows][k]
-//   grid (ceil(rows/4), 1, 1) threads (128, 1, 1)
-//
-// kernel_swiglu_quantize_i8_convrot          params KArgsConvRotQuant {k = 2*hidden}
-//   h[i] = silu(x[i]) * x[hidden + i], then convrot int8 quantize
-//   [1] x12 f32 [rows][k]  [2] out_q int8 [rows][hidden]  [3] out_scale f32 [rows]
-//   grid (ceil(rows/4), 1, 1) threads (128, 1, 1)
-//
-// kernel_quantize_i8_convrot                 params KArgsConvRotQuant
-//   [1] x f32 [rows][k]  [2] out_q int8  [3] out_scale f32 [rows]
-//   grid (ceil(rows/4), 1, 1) threads (128, 1, 1)
-//
-// kernel_vosr_qkv_prep_f16 (KArgsQkvPrep, use_rope = 1) and
-// kernel_vosr_ca_qkv_prep_f16 (KArgsQkvPrep, use_rope = 0); both take 9 buffers,
-// null cos/sin for the cross-attention variant:
-//   [1] a0  f32 [batch*tokens][3*dim] for self, [batch*tokens][dim] for cross
-//   [2] a1  f32 null for self, [batch*tokens][2*dim] for cross  (k then v)
-//   [3] q_norm f32 [64]      [4] k_norm f32 [64]
-//   [5] cos f32 [tokens][64] (null if !use_rope)
-//   [6] sin f32 [tokens][64] (null if !use_rope)
-//   [7] Q f16 [batch*heads][tokens][64]  [8] K [9] V
-//   grid (ceil(tokens/64), num_heads, batch) threads (64, 1, 1)
-//
-// kernel_flash_attn_nax_d64   params KArgsFlashAttn {Sq, Sk, num_heads, batch, scale}
-//   [1] Q f16 [batch*heads][Sq][64] [2] K [3] V [4] out f32 [batch*Sq][heads*64]
-//   grid (ceil(Sq/64), num_heads*batch, 1) threads (128, 1, 1)
-//
-// kernel_gemm_i8_convrot      (see dinov2.cpp ABI note)
-//   [1] A int8 [rows][k] [2] ascl f32 [rows] [3] W int8 [n][k] [4] wscl f32 [n]
-//   [5] bias [6] gate [7] residual [8] out f32   (residual may alias out)
+// kernel_dit_x_embed        params KArgsDitXEmbed {rows, tokens_per_tile, side, latent_c,
+//                             lh, lw, out_features, patch}
+//   [1] lq f32 [16][lh][lw]  [2] z f32 [16][lh][lw]  [3] coords int2 [batch] = (hi, wi)
+//   [4] x_embed_w f32 [out_features][128]  [5] x_embed_b f32 [out_features]
+//   [6] dst f32 [rows][out_features]
+//   grid (ceil(rows/32), 1, 1) threads (128, 1, 1)
+// kernel_dit_final_unpatchify  params KArgsDitFinal {rows, k, channels, side, patch,
+//                             tokens_per_tile, pad0, pad1}
+//   [1] x f32 [rows][k]  [2] final_w f32 [64][k]  [3] final_b f32 [64]
+//   [4] u_tiles f32 [batch][channels][side*patch][side*patch]
+//   grid (ceil(rows/64), 1, 1) threads (128, 1, 1)
+// kernel_rms_mul_add_quantize_i8_convrot   params KArgsConvRotQuant (row_stride 0)
+//   [1] x f32 [rows][k] [2] f0 [k] [3] f1 [k] [4] q int8 [5] scale [rows]   grid (rows,1,1)/256
+// kernel_rms_mul_add_f32                   same, [4] dst f32                  grid (rows,1,1)/256
+// kernel_swiglu_quantize_i8_convrot        params {k = 4096, row_stride = 8192}
+//   [1] x12 f32 [rows][8192] [2] q int8 [rows][4096] [3] scale [rows]     grid (rows,1,1)/256
+// kernel_quantize_i8_convrot               [1] x [2] q [3] scale          grid (rows,1,1)/256
+// kernel_mul_mm_i8_convrot_64x128          [1] weight [2] activation [3] act_scale
+//   [4] weight_scale [5] bias [6] dst [7] gate [8] residual
 //   grid (ceil(n/128), ceil(rows/64), 1) threads (128, 1, 1)
+// kernel_vosr_qkv_prep_f16 / kernel_vosr_ca_qkv_prep_f16   params KArgsQkvPrep
+//   grid (tokens, ceil(heads/4), batch) threads (128, 1, 1)
+// kernel_flash_attn_nax_d64   params KArgsFlashAttn
+//   grid (ceil(Sq/64), heads, batch) threads (128, 1, 1)
+// kernel_gaussian_weights_2d / kernel_tile_accumulate / kernel_tile_normalize
+//   (shaders/vae_ops.metal) Gaussian tile blending of u into the latent canvas.
 // ===========================================================================
 
 #include "vosr_model.h"
@@ -107,39 +70,76 @@ constexpr int DIT_DIM = 1536;
 constexpr int DIT_HEADS = 24;
 constexpr int DIT_HEAD_DIM = 64;
 constexpr int DIT_BLOCKS = 36;
-constexpr int DIT_TRAIN_TOKENS = 1024; // 32 x 32 latent patches (the 64x64 training tile)
-constexpr int DIT_HIDDEN12 = 2 * 4096; // SwiGLU w12 output width (8192)
-constexpr int DIT_HIDDEN = 4096;       // SwiGLU inner width
-constexpr int Z_CA_TOKENS = 1024;      // DINOv2 patch count per tile
+constexpr int DIT_SIDE = 64;        // latent tile side supported by the shaders
+constexpr int DIT_GRID = 32;        // patch grid per side
+constexpr int DIT_TOKENS = 1024;    // DIT_GRID^2
+constexpr int DIT_HIDDEN12 = 8192;  // SwiGLU w12 output width
+constexpr int DIT_HIDDEN = 4096;    // SwiGLU inner width
 constexpr int LAT_CH = 16;
-constexpr int ROPE_BASE_GRID = 32;     // training-time patch grid (64 / 2)
+constexpr int Z_TOKENS = 1024;      // z_ca tokens per tile (equals DIT_TOKENS)
 constexpr float GAUSS_VAR = 0.01f;
 
 struct KDitXEmbed {
-    int32_t batch;
-    int32_t tokens;
-    int32_t dim;
+    int32_t rows;
+    int32_t tokens_per_tile;
+    int32_t side;
+    int32_t latent_c;
+    int32_t lh;
+    int32_t lw;
+    int32_t out_features;
     int32_t patch;
-    int32_t in_ch;
-    int32_t grid;
-    int32_t lat_w;
-    int32_t lat_h;
 };
 
-struct KDitFinalUnpatch {
-    int32_t batch;
-    int32_t tokens;
-    int32_t dim;
+struct KDitFinal {
+    int32_t rows;
+    int32_t k;
     int32_t channels;
+    int32_t side;
     int32_t patch;
-    int32_t grid;
+    int32_t tokens_per_tile;
     int32_t pad0;
     int32_t pad1;
+};
+
+struct KGauss2d {
+    int32_t C;
+    int32_t th;
+    int32_t tw;
+    int32_t pad0;
+    float var;
+    float pad1;
+};
+
+struct KTileAcc {
+    int32_t C;
+    int32_t H;
+    int32_t W;
+    int32_t th;
+    int32_t tw;
+    int32_t y0;
+    int32_t x0;
+    int32_t pad0;
+};
+
+struct KTileNorm {
+    int32_t C;
+    int32_t H;
+    int32_t W;
+    int32_t pad0;
 };
 
 // ---------------------------------------------------------------------------
 // tensor helpers
 // ---------------------------------------------------------------------------
+
+const float* f32_tensor(const SafetensorsFile& w, const std::string& name) {
+    const TensorView& t = w.get(name);
+    if (t.dtype != "F32") {
+        fprintf(stderr, "dit: tensor '%s' must be F32 (got %s)\n", name.c_str(), t.dtype.c_str());
+        abort();
+    }
+    return t.f32();
+}
 
 const void* wmat_i8(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
@@ -154,39 +154,38 @@ const void* wmat_i8(const SafetensorsFile& w, const std::string& name) {
 }
 
 const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
-    std::string stem = weight_name;
-    const std::string suffix = ".weight";
-    if (stem.size() > suffix.size() &&
-        stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        stem = stem.substr(0, stem.size() - suffix.size());
+    static const char* suffixes[] = {"_scale", ".scale", ".weight_scale"};
+    for (const char* s : suffixes) {
+        const std::string cand = weight_name + s;
+        if (w.has(cand)) return w.get(cand).data;
     }
-    const char* candidates[] = {".weight.scale", ".scale", "_scale"};
-    for (const char* c : candidates) {
-        if (w.has(weight_name + c)) return w.get(weight_name + c).data;
-        if (w.has(stem + c)) return w.get(stem + c).data;
-    }
-    fprintf(stderr, "dit: missing weight scale for '%s' (tried .weight.scale / .scale / _scale)\n",
-            weight_name.c_str());
+    fprintf(stderr, "dit: missing weight scale for '%s'\n", weight_name.c_str());
     abort();
 }
 
-const float* f32_tensor(const SafetensorsFile& w, const std::string& name) {
-    const TensorView& t = w.get(name);
-    if (t.dtype != "F32") {
-        fprintf(stderr, "dit: tensor '%s' must be F32 (got %s)\n", name.c_str(), t.dtype.c_str());
-        abort();
-    }
-    return t.f32();
+// optional debug taps (VOSR_DUMP_DIR), read only after the command buffer completed
+const char* dv_dump_dir() {
+    const char* d = getenv("VOSR_DUMP_DIR");
+    return (d && *d) ? d : nullptr;
+}
+
+void dv_dump(const char* name, const void* data, size_t count, size_t elem) {
+    const char* dir = dv_dump_dir();
+    if (!dir) return;
+    const std::string path = std::string(dir) + "/" + name;
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    fwrite(data, elem, count, f);
+    fclose(f);
 }
 
 // ---------------------------------------------------------------------------
 // kernel launchers
 // ---------------------------------------------------------------------------
 
-void gemm_i8(gpu::Device& dev, int k, int n, int rows,
-             const void* A, const void* ascl, const void* W, const void* wscl,
-             const void* bias, const void* gate, const void* residual, void* out,
-             int tokens_per_batch) {
+void gemm_i8(gpu::Device& dev, int k, int n, int rows, const void* W, const void* A,
+             const void* ascl, const void* Wscl, const void* bias, void* out, const void* gate,
+             const void* residual) {
     KArgsGemmI8ConvRot p{};
     p.k = k;
     p.n = n;
@@ -195,148 +194,111 @@ void gemm_i8(gpu::Device& dev, int k, int n, int rows,
     p.has_gate = gate ? 1 : 0;
     p.has_residual = residual ? 1 : 0;
     p.gate_stride = 0;
-    p.tokens_per_batch = tokens_per_batch;
-    uint32_t gx = (uint32_t)((n + 127) / 128);
-    uint32_t gy = (uint32_t)((rows + 63) / 64);
-    dev.dispatch("kernel_gemm_i8_convrot", gx, gy, 1, 128, 1, 1, &p, sizeof(p),
-                 {A, ascl, W, wscl, bias, gate, residual, out});
+    p.tokens_per_batch = DIT_TOKENS;
+    dev.dispatch("kernel_mul_mm_i8_convrot_64x128", (uint32_t)((n + 127) / 128),
+                 (uint32_t)((rows + 63) / 64), 1, 128, 1, 1, &p, sizeof(p),
+                 {W, A, ascl, Wscl, bias, out, gate, residual});
 }
 
-void rms_mul_add_quant(gpu::Device& dev, int rows, int k, float eps,
-                       const void* x, const void* f0, const void* f1,
-                       void* out_q, void* out_scl) {
+void rms_mul_add_quant(gpu::Device& dev, int rows, int k, float eps, const void* x, const void* f0,
+                       const void* f1, void* q, void* scl) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
-    p.row_stride = (uint32_t)k;
+    p.row_stride = 0; // f0/f1 are single [k] vectors shared by every row
     p.eps = eps;
-    uint32_t gx = (uint32_t)((rows + 3) / 4);
-    dev.dispatch("kernel_rms_mul_add_quantize_i8_convrot", gx, 1, 1, 128, 1, 1, &p, sizeof(p),
-                 {x, f0, f1, out_q, out_scl});
+    dev.dispatch("kernel_rms_mul_add_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p,
+                 sizeof(p), {x, f0, f1, q, scl});
 }
 
-void rms_mul_add_f32(gpu::Device& dev, int rows, int k, float eps,
-                     const void* x, const void* f0, const void* f1, void* out) {
+void rms_mul_add_f32(gpu::Device& dev, int rows, int k, float eps, const void* x, const void* f0,
+                     const void* f1, void* out) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
-    p.row_stride = (uint32_t)k;
+    p.row_stride = 0;
     p.eps = eps;
-    uint32_t gx = (uint32_t)((rows + 3) / 4);
-    dev.dispatch("kernel_rms_mul_add_f32", gx, 1, 1, 128, 1, 1, &p, sizeof(p),
+    dev.dispatch("kernel_rms_mul_add_f32", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p),
                  {x, f0, f1, out});
 }
 
-void swiglu_quant(gpu::Device& dev, int rows, int k, const void* x12, void* out_q, void* out_scl) {
+void swiglu_quant(gpu::Device& dev, int rows, const void* x12, void* q, void* scl) {
     KArgsConvRotQuant p{};
-    p.k = k;
+    p.k = DIT_HIDDEN;
     p.rows = rows;
-    p.row_stride = (uint32_t)k;
+    p.row_stride = (uint32_t)DIT_HIDDEN12; // real row stride of the [rows][8192] input
     p.eps = 0.0f;
-    uint32_t gx = (uint32_t)((rows + 3) / 4);
-    dev.dispatch("kernel_swiglu_quantize_i8_convrot", gx, 1, 1, 128, 1, 1, &p, sizeof(p),
-                 {x12, out_q, out_scl});
+    dev.dispatch("kernel_swiglu_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p,
+                 sizeof(p), {x12, q, scl});
 }
 
-void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* out_q, void* out_scl) {
+void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* q, void* scl) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
-    p.row_stride = (uint32_t)k;
+    p.row_stride = 0;
     p.eps = 0.0f;
-    uint32_t gx = (uint32_t)((rows + 3) / 4);
-    dev.dispatch("kernel_quantize_i8_convrot", gx, 1, 1, 128, 1, 1, &p, sizeof(p),
-                 {x, out_q, out_scl});
+    dev.dispatch("kernel_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p),
+                 {x, q, scl});
 }
 
 void x_embed(gpu::Device& dev, const KDitXEmbed& p, const void* lq, const void* z,
-             const void* rects, const void* W, const void* bias, void* out) {
-    uint32_t gx = (uint32_t)((p.dim + 127) / 128);
-    dev.dispatch("kernel_dit_x_embed", gx, (uint32_t)(p.batch * p.tokens), 1, 128, 1, 1,
-                 &p, sizeof(p), {lq, z, rects, W, bias, out});
+             const void* coords, const void* W, const void* b, void* out) {
+    dev.dispatch("kernel_dit_x_embed", (uint32_t)((p.rows + 31) / 32), 1, 1, 128, 1, 1, &p,
+                 sizeof(p), {lq, z, coords, W, b, out});
 }
 
-void final_unpatchify(gpu::Device& dev, const KDitFinalUnpatch& p, const void* xmod,
-                      const void* W, const void* bias, void* out) {
-    const int side = p.grid * p.patch;
-    const int64_t total = (int64_t)p.batch * p.channels * side * side;
-    uint32_t gx = (uint32_t)((total + 255) / 256);
-    dev.dispatch("kernel_dit_final_unpatchify", gx, 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {xmod, W, bias, out});
+void final_unpatchify(gpu::Device& dev, const KDitFinal& p, const void* x, const void* W,
+                      const void* b, void* u_tiles) {
+    dev.dispatch("kernel_dit_final_unpatchify", (uint32_t)((p.rows + 63) / 64), 1, 1, 128, 1, 1,
+                 &p, sizeof(p), {x, W, b, u_tiles});
 }
 
-void qkv_prep(gpu::Device& dev, int tokens, int num_heads, int batch, const char* kernel,
-              const void* a0, const void* a1, const void* q_norm, const void* k_norm,
-              const void* cos_t, const void* sin_t, void* Q, void* K, void* V, bool use_rope) {
-    KArgsQkvPrep p{};
-    p.tokens = tokens;
-    p.num_heads = num_heads;
-    p.head_dim = DIT_HEAD_DIM;
-    p.batch = batch;
-    p.use_qk_norm = 1;
-    p.use_rope = use_rope ? 1 : 0;
-    p.eps = 1e-6f;
-    p.pad0 = 0.0f;
-    uint32_t gx = (uint32_t)((tokens + 63) / 64);
-    dev.dispatch(kernel, gx, (uint32_t)num_heads, (uint32_t)batch, 64, 1, 1, &p, sizeof(p),
-                 {a0, a1, q_norm, k_norm, cos_t, sin_t, Q, K, V});
+// kernel_vosr_qkv_prep_f16 takes one packed qkv input (8 buffers),
+// kernel_vosr_ca_qkv_prep_f16 takes separate q and kv inputs (7 buffers, no rope tables).
+void qkv_prep_self(gpu::Device& dev, const KArgsQkvPrep& p, const void* qkv, const void* qn,
+                   const void* kn, const void* cos_t, const void* sin_t, void* Q, void* K,
+                   void* V) {
+    dev.dispatch("kernel_vosr_qkv_prep_f16", (uint32_t)p.tokens,
+                 (uint32_t)((p.num_heads + 3) / 4), (uint32_t)p.batch, 128, 1, 1, &p, sizeof(p),
+                 {qkv, qn, kn, cos_t, sin_t, Q, K, V});
 }
 
-void flash_attn(gpu::Device& dev, int Sq, int Sk, int num_heads, int batch,
-                const void* Q, const void* K, const void* V, void* out) {
-    KArgsFlashAttn p{};
-    p.Sq = Sq;
-    p.Sk = Sk;
-    p.num_heads = num_heads;
-    p.batch = batch;
-    p.scale = 1.0f / std::sqrt((float)DIT_HEAD_DIM);
-    p.pad0 = p.pad1 = p.pad2 = 0;
-    uint32_t gx = (uint32_t)((Sq + 63) / 64);
-    dev.dispatch("kernel_flash_attn_nax_d64", gx, (uint32_t)(num_heads * batch), 1, 128, 1, 1,
-                 &p, sizeof(p), {Q, K, V, out});
+void qkv_prep_cross(gpu::Device& dev, const KArgsQkvPrep& p, const void* q, const void* kv,
+                    const void* qn, const void* kn, void* Q, void* K, void* V) {
+    dev.dispatch("kernel_vosr_ca_qkv_prep_f16", (uint32_t)p.tokens,
+                 (uint32_t)((p.num_heads + 3) / 4), (uint32_t)p.batch, 128, 1, 1, &p, sizeof(p),
+                 {q, kv, qn, kn, Q, K, V});
 }
 
-// ---------------------------------------------------------------------------
-// host side RoPE tables, identical to VisionRotaryEmbeddingFast(dim=32, pt=32)
-// and to LightningDiT._get_dynamic_rope for a different patch grid.
-//   freqs[j] = 1 / (10000 ^ (2j / 32)),  j in [0, 16)
-//   pos(i)   = i / grid * 32
-//   cos[t][:] = [ cos(pos_y*freq)[0..15] (x2), cos(pos_x*freq)[0..15] (x2) ]
-// ---------------------------------------------------------------------------
+void flash_attn(gpu::Device& dev, const KArgsFlashAttn& p, const void* Q, const void* K,
+                const void* V, void* out) {
+    dev.dispatch("kernel_flash_attn_nax_d64", (uint32_t)((p.Sq + 63) / 64), (uint32_t)p.num_heads,
+                 (uint32_t)p.batch, 128, 1, 1, &p, sizeof(p), {Q, K, V, out});
+}
 
-void build_rope(int grid, std::vector<float>& cos_out, std::vector<float>& sin_out) {
-    const int half = DIT_HEAD_DIM / 2;      // 32
-    const int nfreq = half / 2;             // 16
-    std::vector<double> freq((size_t)nfreq);
-    for (int j = 0; j < nfreq; ++j) {
-        freq[(size_t)j] = std::exp(-std::log(10000.0) * (double)(2 * j) / (double)half);
-    }
-    cos_out.assign((size_t)grid * grid * DIT_HEAD_DIM, 0.0f);
-    sin_out.assign((size_t)grid * grid * DIT_HEAD_DIM, 0.0f);
-    for (int y = 0; y < grid; ++y) {
-        const double py = (grid > 0) ? (double)y / (double)grid * (double)ROPE_BASE_GRID : 0.0;
-        for (int x = 0; x < grid; ++x) {
-            const double px = (grid > 0) ? (double)x / (double)grid * (double)ROPE_BASE_GRID : 0.0;
-            const size_t tok = (size_t)y * grid + x;
-            float* c = cos_out.data() + tok * DIT_HEAD_DIM;
-            float* s = sin_out.data() + tok * DIT_HEAD_DIM;
-            for (int j = 0; j < nfreq; ++j) {
-                const double ay = py * freq[(size_t)j];
-                const double ax = px * freq[(size_t)j];
-                for (int r = 0; r < 2; ++r) {
-                    c[(size_t)(2 * j + r)] = (float)std::cos(ay);
-                    s[(size_t)(2 * j + r)] = (float)std::sin(ay);
-                    c[(size_t)(half + 2 * j + r)] = (float)std::cos(ax);
-                    s[(size_t)(half + 2 * j + r)] = (float)std::sin(ax);
-                }
-            }
-        }
-    }
+void gauss2d(gpu::Device& dev, int C, int th, int tw, void* dst) {
+    KGauss2d p{C, th, tw, 0, GAUSS_VAR, 0.0f};
+    dev.dispatch("kernel_gaussian_weights_2d", (uint32_t)th, 1, 1, 256, 1, 1, &p, sizeof(p), {dst});
+}
+
+void tile_acc(gpu::Device& dev, int C, int H, int W, int th, int tw, int y0, int x0,
+              const void* tile, const void* gw, void* acc, void* wacc) {
+    KTileAcc p{C, H, W, th, tw, y0, x0, 0};
+    dev.dispatch("kernel_tile_accumulate", (uint32_t)C, (uint32_t)th, 1, 128, 1, 1, &p, sizeof(p),
+                 {tile, gw, acc, wacc});
+}
+
+void tile_norm(gpu::Device& dev, int C, int H, int W, const void* acc, const void* wacc,
+               void* dst) {
+    KTileNorm p{C, H, W, 0};
+    dev.dispatch("kernel_tile_normalize", (uint32_t)C, 1, 1, 256, 1, 1, &p, sizeof(p),
+                 {acc, wacc, dst});
 }
 
 // ---------------------------------------------------------------------------
 // t != 1.0 fallback: build the fused modulation tensors on the host
-//   layout: [block][6][DIT_DIM] = f0_msa, f1_msa, gate_msa, f0_mlp, f1_mlp, gate_mlp
+//   layout [block][6][DIT_DIM] = f0_msa, f1_msa, gate_msa, f0_mlp, f1_mlp, gate_mlp
 // ---------------------------------------------------------------------------
 
 void silu_inplace(std::vector<float>& v) {
@@ -422,19 +384,6 @@ void build_modulations_cpu(const SafetensorsFile& w, float t, std::vector<float>
     }
 }
 
-void gaussian_weights(int tile, std::vector<float>& out) {
-    out.resize((size_t)tile * tile);
-    const float mid = (tile - 1) * 0.5f;
-    std::vector<float> wy((size_t)tile);
-    for (int i = 0; i < tile; ++i) {
-        const float d = ((float)i - mid) / (float)tile;
-        wy[(size_t)i] = std::exp(-(d * d) / (2.0f * GAUSS_VAR));
-    }
-    for (int y = 0; y < tile; ++y) {
-        for (int x = 0; x < tile; ++x) out[(size_t)y * tile + x] = wy[(size_t)y] * wy[(size_t)x];
-    }
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -451,21 +400,15 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
                           float* out_u_blended) {
     const int ntiles = (int)tile_coords.size();
     if (ntiles == 0) return;
-    const int bmax = std::max(1, batch_tiles);
-    const int D = DIT_DIM;
-    const int side = lt_size;
-    if (side % 2 != 0) {
-        fprintf(stderr, "dit: latent tile side %d is not a multiple of the patch size 2\n", side);
+    if (lt_size != DIT_SIDE) {
+        fprintf(stderr, "dit: tile side %d is not supported; the DiT kernels implement the %d "
+                        "latent pixel training tile\n", lt_size, DIT_SIDE);
         abort();
     }
-    const int grid = side / 2;
-    const int TOK = grid * grid;
-    if (TOK > DIT_TRAIN_TOKENS) {
-        fprintf(stderr,
-                "vosr: warning: DiT tile %d latent px (%d tokens) is larger than the 64 latent px "
-                "training tile; results are out of distribution and memory use grows with tokens\n",
-                side, TOK);
-    }
+    const int bmax = std::max(1, batch_tiles);
+    const int D = DIT_DIM;
+    const int TOK = DIT_TOKENS;
+    const int rows_max = bmax * TOK;
 
     // ---- modulation tensors (t1_* fast path, host fallback) ----
     const bool have_t1 = weights.has("dit.blocks.0.t1_f0_msa");
@@ -489,35 +432,19 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
         const std::string n = "dit.blocks." + std::to_string(b) + "." + names[slot];
         return f32_tensor(weights, n);
     };
-    const float* final_f0 = fin_gpu.ok() ? fin_gpu.as<float>()
-                                        : f32_tensor(weights, "dit.final_layer.t1_f0");
-    const float* final_f1 = fin_gpu.ok() ? fin_gpu.as<float>() + D
-                                        : f32_tensor(weights, "dit.final_layer.t1_f1");
+    const float* final_f0 =
+        fin_gpu.ok() ? fin_gpu.as<float>() : f32_tensor(weights, "dit.final_layer.t1_f0");
+    const float* final_f1 =
+        fin_gpu.ok() ? fin_gpu.as<float>() + D : f32_tensor(weights, "dit.final_layer.t1_f1");
 
-    // ---- RoPE tables ----
-    gpu::Buf rope_cos_g, rope_sin_g;
-    const void* rope_cos = nullptr;
-    const void* rope_sin = nullptr;
-    if (grid == ROPE_BASE_GRID && weights.has("dit.feat_rope.cos") &&
-        weights.has("dit.feat_rope.sin")) {
-        rope_cos = f32_tensor(weights, "dit.feat_rope.cos");
-        rope_sin = f32_tensor(weights, "dit.feat_rope.sin");
-    } else {
-        std::vector<float> rc, rs;
-        build_rope(grid, rc, rs);
-        rope_cos_g = dev.alloc(sizeof(float) * rc.size());
-        rope_sin_g = dev.alloc(sizeof(float) * rs.size());
-        if (!rope_cos_g.ok() || !rope_sin_g.ok()) {
-            fprintf(stderr, "dit: rope buffer allocation failed\n");
-            abort();
-        }
-        memcpy(rope_cos_g.p, rc.data(), sizeof(float) * rc.size());
-        memcpy(rope_sin_g.p, rs.data(), sizeof(float) * rs.size());
-        rope_cos = rope_cos_g.p;
-        rope_sin = rope_sin_g.p;
-    }
+    const void* rope_cos = f32_tensor(weights, "dit.feat_rope.cos");
+    const void* rope_sin = f32_tensor(weights, "dit.feat_rope.sin");
+    const void* xe_w = f32_tensor(weights, "dit.x_embedder.weight");
+    const void* xe_b = f32_tensor(weights, "dit.x_embedder.bias");
+    const void* fl_w = f32_tensor(weights, "dit.final_layer.linear.weight");
+    const void* fl_b = f32_tensor(weights, "dit.final_layer.linear.bias");
 
-    // ---- buffers (max tile geometry, reused across batches) ----
+    // ---- buffers ----
     auto alloc = [&](size_t n_elems, size_t elem) {
         gpu::Buf b = dev.alloc(n_elems * elem);
         if (!b.ok()) {
@@ -527,40 +454,44 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
         return b;
     };
     const size_t lat_elems = (size_t)LAT_CH * lh * lw;
-    const int max_rows = bmax * TOK;
-    const int max_zrows = bmax * Z_CA_TOKENS;
     gpu::Buf b_lq = alloc(lat_elems, 4);
     gpu::Buf b_z = alloc(lat_elems, 4);
-    gpu::Buf b_rects = alloc((size_t)bmax * 4, 4);
-    gpu::Buf b_x = alloc((size_t)max_rows * D, 4);
-    gpu::Buf b_xq = alloc((size_t)max_rows * D, 1);
-    gpu::Buf b_xs = alloc((size_t)max_rows, 4);
-    gpu::Buf b_qkv = alloc((size_t)max_rows * 3 * D, 4);
+    gpu::Buf b_coords = alloc((size_t)bmax * 2, 4);
+    gpu::Buf b_x = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_xq = alloc((size_t)rows_max * D, 1);
+    gpu::Buf b_xs = alloc((size_t)rows_max, 4);
+    gpu::Buf b_qkv = alloc((size_t)rows_max * 3 * D, 4);
     gpu::Buf b_q = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
     gpu::Buf b_k = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
     gpu::Buf b_v = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_attn = alloc((size_t)max_rows * D, 4);
-    gpu::Buf b_attni = alloc((size_t)max_rows * D, 1);
-    gpu::Buf b_attns = alloc((size_t)max_rows, 4);
-    gpu::Buf b_caq = alloc((size_t)max_rows * D, 4);
-    gpu::Buf b_caqi = alloc((size_t)max_rows * D, 1);
-    gpu::Buf b_caqs = alloc((size_t)max_rows, 4);
-    gpu::Buf b_cakv = alloc((size_t)max_zrows * 2 * D, 4);
+    gpu::Buf b_attn = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_attni = alloc((size_t)rows_max * D, 1);
+    gpu::Buf b_attns = alloc((size_t)rows_max, 4);
+    gpu::Buf b_caq = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_caqi = alloc((size_t)rows_max * D, 1);
+    gpu::Buf b_caqs = alloc((size_t)rows_max, 4);
+    gpu::Buf b_cakv = alloc((size_t)rows_max * 2 * D, 4);
     gpu::Buf b_caq2 = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_cak = alloc((size_t)bmax * DIT_HEADS * Z_CA_TOKENS * DIT_HEAD_DIM, 2);
-    gpu::Buf b_cav = alloc((size_t)bmax * DIT_HEADS * Z_CA_TOKENS * DIT_HEAD_DIM, 2);
-    gpu::Buf b_caout = alloc((size_t)max_rows * D, 4);
-    gpu::Buf b_caouti = alloc((size_t)max_rows * D, 1);
-    gpu::Buf b_caouts = alloc((size_t)max_rows, 4);
-    gpu::Buf b_x12 = alloc((size_t)max_rows * DIT_HIDDEN12, 4);
-    gpu::Buf b_hq = alloc((size_t)max_rows * DIT_HIDDEN, 1);
-    gpu::Buf b_hs = alloc((size_t)max_rows, 4);
-    gpu::Buf b_xmod = alloc((size_t)max_rows * D, 4);
-    gpu::Buf b_ut = alloc((size_t)bmax * LAT_CH * side * side, 4);
-    gpu::Buf b_zca = alloc((size_t)max_zrows * D, 4);
-    gpu::Buf b_zcai = alloc((size_t)max_zrows * D, 1);
-    gpu::Buf b_zcas = alloc((size_t)max_zrows, 4);
+    gpu::Buf b_cak = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+    gpu::Buf b_cav = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+    gpu::Buf b_caout = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_caouti = alloc((size_t)rows_max * D, 1);
+    gpu::Buf b_caouts = alloc((size_t)rows_max, 4);
+    gpu::Buf b_x12 = alloc((size_t)rows_max * DIT_HIDDEN12, 4);
+    gpu::Buf b_hq = alloc((size_t)rows_max * DIT_HIDDEN, 1);
+    gpu::Buf b_hs = alloc((size_t)rows_max, 4);
+    gpu::Buf b_xmod = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_ut = alloc((size_t)bmax * LAT_CH * DIT_SIDE * DIT_SIDE, 4);
+    gpu::Buf b_zca = alloc((size_t)rows_max * D, 4);
+    gpu::Buf b_zcai = alloc((size_t)rows_max * D, 1);
+    gpu::Buf b_zcas = alloc((size_t)rows_max, 4);
+    gpu::Buf b_acc = alloc((size_t)LAT_CH * lh * lw, 4);
+    gpu::Buf b_wacc = alloc((size_t)lh * lw, 4);
+    gpu::Buf b_gw = alloc((size_t)LAT_CH * DIT_SIDE * DIT_SIDE, 4);
+    gpu::Buf b_blend = alloc((size_t)LAT_CH * lh * lw, 4);
 
+    memset(b_acc.p, 0, (size_t)LAT_CH * lh * lw * 4);
+    memset(b_wacc.p, 0, (size_t)lh * lw * 4);
     memcpy(b_lq.p, lq_latent, sizeof(float) * lat_elems);
     memcpy(b_z.p, z_latent, sizeof(float) * lat_elems);
 
@@ -586,63 +517,57 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     float* zca_g = b_zca.as<float>();
     int8_t* zcai_g = b_zcai.as<int8_t>();
     float* zcas_g = b_zcas.as<float>();
-
-    const void* xe_w = weights.ptr("dit.x_embedder.proj.weight");
-    const void* xe_b = weights.ptr("dit.x_embedder.proj.bias");
-    const void* fl_w = weights.ptr("dit.final_layer.linear.weight");
-    const void* fl_b = weights.ptr("dit.final_layer.linear.bias");
     const bool explicit_q = (z_ca_q != nullptr && z_ca_scale != nullptr);
 
-    std::vector<float> u_acc((size_t)LAT_CH * lh * lw, 0.0f);
-    std::vector<float> w_acc((size_t)lh * lw, 0.0f);
-    std::vector<float> gauss;
-    gaussian_weights(side, gauss);
+    gauss2d(dev, LAT_CH, DIT_SIDE, DIT_SIDE, b_gw.p);
 
-    const size_t tile_lat = (size_t)Z_CA_TOKENS * D;
+    const size_t tile_lat = (size_t)Z_TOKENS * D;
 
     for (int start = 0; start < ntiles; start += bmax) {
         const int B = std::min(bmax, ntiles - start);
         const int rows = B * TOK;
-        const int zrows = B * Z_CA_TOKENS;
 
-        int32_t* rects = b_rects.as<int32_t>();
+        int32_t* coords = b_coords.as<int32_t>();
         for (int i = 0; i < B; ++i) {
-            rects[i * 4 + 0] = tile_coords[(size_t)(start + i)].second * 8;
-            rects[i * 4 + 1] = tile_coords[(size_t)(start + i)].first * 8;
-            rects[i * 4 + 2] = side;
-            rects[i * 4 + 3] = side;
-            if (!(z_ca_q && z_ca_scale)) {
-                memcpy(zca_g + (size_t)i * tile_lat, z_ca + (size_t)(start + i) * tile_lat,
-                       sizeof(float) * tile_lat);
-            }
-            if (z_ca_q && z_ca_scale) {
+            coords[i * 2 + 0] = tile_coords[(size_t)(start + i)].first;
+            coords[i * 2 + 1] = tile_coords[(size_t)(start + i)].second;
+            if (explicit_q) {
                 memcpy(zcai_g + (size_t)i * tile_lat, z_ca_q + (size_t)(start + i) * tile_lat,
                        sizeof(int8_t) * tile_lat);
-                memcpy(zcas_g + (size_t)i * Z_CA_TOKENS,
-                       z_ca_scale + (size_t)(start + i) * Z_CA_TOKENS,
-                       sizeof(float) * (size_t)Z_CA_TOKENS);
+                memcpy(zcas_g + (size_t)i * Z_TOKENS,
+                       z_ca_scale + (size_t)(start + i) * Z_TOKENS,
+                       sizeof(float) * (size_t)Z_TOKENS);
+            } else {
+                memcpy(zca_g + (size_t)i * tile_lat, z_ca + (size_t)(start + i) * tile_lat,
+                       sizeof(float) * tile_lat);
             }
         }
 
         dev.begin();
 
+        // ---- 1. patch embed of [lq, z] ----
         {
             KDitXEmbed p{};
-            p.batch = B;
-            p.tokens = TOK;
-            p.dim = D;
+            p.rows = rows;
+            p.tokens_per_tile = TOK;
+            p.side = DIT_GRID;
+            p.latent_c = LAT_CH;
+            p.lh = lh;
+            p.lw = lw;
+            p.out_features = D;
             p.patch = 2;
-            p.in_ch = LAT_CH;
-            p.grid = grid;
-            p.lat_w = lw;
-            p.lat_h = lh;
-            x_embed(dev, p, b_lq.p, b_z.p, b_rects.p, xe_w, xe_b, x);
+            x_embed(dev, p, b_lq.p, b_z.p, b_coords.p, xe_w, xe_b, x);
         }
-        if (!explicit_q) {
-            // z_ca was handed over as f32: quantize this batch's rows once
-            quantize_i8(dev, zrows, D, zca_g, zcai_g, zcas_g);
+        if (!explicit_q) quantize_i8(dev, rows, D, zca_g, zcai_g, zcas_g);
+        if (dv_dump_dir()) {
+            dev.commit();
+            dv_dump("dit_x_embed.bin", x, (size_t)rows * D, 4);
+            dv_dump("dit_rope_cos.bin", rope_cos, 65536, 4);
+            dv_dump("dit_rope_sin.bin", rope_sin, 65536, 4);
+            dev.begin();
         }
 
+        // ---- 2. 36 blocks ----
         for (int b = 0; b < DIT_BLOCKS; ++b) {
             const std::string base = "dit.blocks." + std::to_string(b);
             const std::string qkv_name = base + ".attn.qkv.weight";
@@ -662,96 +587,140 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
 
             // --- self attention ---
             rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_msa, f1_msa, xq, xs);
-            gemm_i8(dev, D, 3 * D, rows, xq, xs, wmat_i8(weights, qkv_name),
-                    wscale(weights, qkv_name), weights.ptr(base + ".attn.qkv.bias"), nullptr,
-                    nullptr, qkvbuf, TOK);
-            qkv_prep(dev, TOK, DIT_HEADS, B, "kernel_vosr_qkv_prep_f16", qkvbuf, nullptr,
-                     weights.ptr(base + ".attn.q_norm.weight"),
-                     weights.ptr(base + ".attn.k_norm.weight"), rope_cos, rope_sin, b_q.p,
-                     b_k.p, b_v.p, true);
-            flash_attn(dev, TOK, TOK, DIT_HEADS, B, b_q.p, b_k.p, b_v.p, attn);
+            gemm_i8(dev, D, 3 * D, rows, wmat_i8(weights, qkv_name), xq, xs,
+                    wscale(weights, qkv_name), weights.get(base + ".attn.qkv.bias").data, qkvbuf,
+                    nullptr, nullptr);
+            KArgsQkvPrep qp{};
+            qp.tokens = TOK;
+            qp.num_heads = DIT_HEADS;
+            qp.head_dim = DIT_HEAD_DIM;
+            qp.batch = B;
+            qp.use_qk_norm = 1;
+            qp.use_rope = 1;
+            qp.eps = 1e-6f;
+            qp.pad0 = 0.0f;
+            qkv_prep_self(dev, qp, qkvbuf, weights.get(base + ".attn.q_norm.weight").data,
+                          weights.get(base + ".attn.k_norm.weight").data, rope_cos, rope_sin,
+                          b_q.p, b_k.p, b_v.p);
+            if (b == 0 && dv_dump_dir()) {
+                dev.commit();
+                dv_dump("dit_b0_preqkv.bin", qkvbuf, (size_t)rows * 3 * D, 4);
+                dv_dump("dit_b0_preq.bin", b_q.p, (size_t)B * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+                dv_dump("dit_b0_qn.bin",
+                        weights.get(base + ".attn.q_norm.weight").data, 64, 4);
+                dev.begin();
+            }
+            KArgsFlashAttn fa{};
+            fa.Sq = TOK;
+            fa.Sk = TOK;
+            fa.num_heads = DIT_HEADS;
+            fa.batch = B;
+            fa.scale = 1.0f / std::sqrt((float)DIT_HEAD_DIM);
+            fa.pad0 = fa.pad1 = fa.pad2 = 0;
+            flash_attn(dev, fa, b_q.p, b_k.p, b_v.p, attn);
             quantize_i8(dev, rows, D, attn, attnq, attns);
-            gemm_i8(dev, D, D, rows, attnq, attns, wmat_i8(weights, proj_name),
-                    wscale(weights, proj_name), weights.ptr(base + ".attn.proj.bias"), gate_msa,
-                    x, x, TOK);
+            gemm_i8(dev, D, D, rows, wmat_i8(weights, proj_name), attnq, attns,
+                    wscale(weights, proj_name), weights.get(base + ".attn.proj.bias").data, x,
+                    gate_msa, x);
 
+            if (b == 0 && dv_dump_dir()) {
+                dev.commit();
+                dv_dump("dit_b0_qkv.bin", qkvbuf, (size_t)rows * 3 * D, 4);
+                dv_dump("dit_b0_attn.bin", attn, (size_t)rows * D, 4);
+                dv_dump("dit_b0_x1.bin", x, (size_t)rows * D, 4);
+                dv_dump("dit_b0_q.bin", b_q.p, (size_t)B * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+                dv_dump("dit_b0_attnq.bin", attnq, (size_t)rows * D, 1);
+                dv_dump("dit_b0_attns.bin", attns, (size_t)rows, 4);
+                dev.begin();
+            }
             // --- cross attention against z_ca ---
             quantize_i8(dev, rows, D, x, caqi, caqs);
-            gemm_i8(dev, D, D, rows, caqi, caqs, wmat_i8(weights, caq_name),
-                    wscale(weights, caq_name), weights.ptr(base + ".cross_attn.q_linear.bias"),
-                    nullptr, nullptr, caq, TOK);
-            gemm_i8(dev, D, 2 * D, zrows, zcai_g, zcas_g, wmat_i8(weights, cakv_name),
-                    wscale(weights, cakv_name), weights.ptr(base + ".cross_attn.kv_linear.bias"),
-                    nullptr, nullptr, cakv, Z_CA_TOKENS);
-            qkv_prep(dev, Z_CA_TOKENS, DIT_HEADS, B, "kernel_vosr_ca_qkv_prep_f16", caq, cakv,
-                     weights.ptr(base + ".cross_attn.q_norm.weight"),
-                     weights.ptr(base + ".cross_attn.k_norm.weight"), nullptr, nullptr, b_caq2.p,
-                     b_cak.p, b_cav.p, false);
-            flash_attn(dev, TOK, Z_CA_TOKENS, DIT_HEADS, B, b_caq2.p, b_cak.p, b_cav.p, caout);
+            gemm_i8(dev, D, D, rows, wmat_i8(weights, caq_name), caqi, caqs,
+                    wscale(weights, caq_name),
+                    weights.get(base + ".cross_attn.q_linear.bias").data, caq, nullptr, nullptr);
+            gemm_i8(dev, D, 2 * D, rows, wmat_i8(weights, cakv_name), zcai_g, zcas_g,
+                    wscale(weights, cakv_name),
+                    weights.get(base + ".cross_attn.kv_linear.bias").data, cakv, nullptr, nullptr);
+            KArgsQkvPrep cap{};
+            cap.tokens = TOK;
+            cap.num_heads = DIT_HEADS;
+            cap.head_dim = DIT_HEAD_DIM;
+            cap.batch = B;
+            cap.use_qk_norm = 1;
+            cap.use_rope = 0;
+            cap.eps = 1e-6f;
+            cap.pad0 = 0.0f;
+            qkv_prep_cross(dev, cap, caq, cakv,
+                           weights.get(base + ".cross_attn.q_norm.weight").data,
+                           weights.get(base + ".cross_attn.k_norm.weight").data, b_caq2.p,
+                           b_cak.p, b_cav.p);
+            flash_attn(dev, fa, b_caq2.p, b_cak.p, b_cav.p, caout);
             quantize_i8(dev, rows, D, caout, caoutq, caouts);
-            gemm_i8(dev, D, D, rows, caoutq, caouts, wmat_i8(weights, caproj_name),
-                    wscale(weights, caproj_name), weights.ptr(base + ".cross_attn.proj.bias"),
-                    nullptr, x, x, TOK);
+            gemm_i8(dev, D, D, rows, wmat_i8(weights, caproj_name), caoutq, caouts,
+                    wscale(weights, caproj_name),
+                    weights.get(base + ".cross_attn.proj.bias").data, x, nullptr, x);
 
+            if (b == 0 && dv_dump_dir()) {
+                dev.commit();
+                dv_dump("dit_b0_x2.bin", x, (size_t)rows * D, 4);
+                dv_dump("dit_b0_caout.bin", caout, (size_t)rows * D, 4);
+                dev.begin();
+            }
             // --- SwiGLU mlp ---
             rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_mlp, f1_mlp, xq, xs);
-            gemm_i8(dev, D, DIT_HIDDEN12, rows, xq, xs, wmat_i8(weights, w12_name),
-                    wscale(weights, w12_name), weights.ptr(base + ".mlp.w12.bias"), nullptr,
-                    nullptr, x12, TOK);
-            swiglu_quant(dev, rows, DIT_HIDDEN12, x12, hq, hs);
-            gemm_i8(dev, DIT_HIDDEN, D, rows, hq, hs, wmat_i8(weights, w3_name),
-                    wscale(weights, w3_name), weights.ptr(base + ".mlp.w3.bias"), gate_mlp, x, x,
-                    TOK);
+            gemm_i8(dev, D, DIT_HIDDEN12, rows, wmat_i8(weights, w12_name), xq, xs,
+                    wscale(weights, w12_name), weights.get(base + ".mlp.w12.bias").data, x12,
+                    nullptr, nullptr);
+            swiglu_quant(dev, rows, x12, hq, hs);
+            gemm_i8(dev, DIT_HIDDEN, D, rows, wmat_i8(weights, w3_name), hq, hs,
+                    wscale(weights, w3_name), weights.get(base + ".mlp.w3.bias").data, x,
+                    gate_mlp, x);
         }
 
+        if (dv_dump_dir()) {
+            dev.commit();
+            dv_dump("dit_afterblk.bin", x, (size_t)rows * D, 4);
+            dv_dump("dit_xmod.bin", x, (size_t)rows * D, 4);
+            dev.begin();
+        }
+        // ---- 3. final layer + unpatchify ----
         rms_mul_add_f32(dev, rows, D, 1e-6f, x, final_f0, final_f1, xmod);
         {
-            KDitFinalUnpatch p{};
-            p.batch = B;
-            p.tokens = TOK;
-            p.dim = D;
+            KDitFinal p{};
+            p.rows = rows;
+            p.k = D;
             p.channels = LAT_CH;
+            p.side = DIT_GRID;
             p.patch = 2;
-            p.grid = grid;
+            p.tokens_per_tile = TOK;
             p.pad0 = p.pad1 = 0;
             final_unpatchify(dev, p, xmod, fl_w, fl_b, ut);
         }
-        dev.commit();
-
+        if (dv_dump_dir()) {
+            dev.commit();
+            dv_dump("dit_u_tiles.bin", ut, (size_t)B * LAT_CH * DIT_SIDE * DIT_SIDE, 4);
+            dev.begin();
+        }
+        // ---- 4. Gaussian blend into the latent canvas ----
         for (int i = 0; i < B; ++i) {
             const int hi = tile_coords[(size_t)(start + i)].first;
             const int wi = tile_coords[(size_t)(start + i)].second;
-            for (int c = 0; c < LAT_CH; ++c) {
-                const float* src = ut + ((size_t)i * LAT_CH + c) * side * side;
-                float* dst = u_acc.data() + ((size_t)c * lh + hi) * lw + wi;
-                for (int y = 0; y < side; ++y) {
-                    const float* srow = src + (size_t)y * side;
-                    const float* grow = gauss.data() + (size_t)y * side;
-                    float* drow = dst + (size_t)y * lw;
-                    for (int x = 0; x < side; ++x) drow[x] += srow[x] * grow[x];
-                }
-            }
-            float* dst = w_acc.data() + (size_t)hi * lw + wi;
-            for (int y = 0; y < side; ++y) {
-                const float* grow = gauss.data() + (size_t)y * side;
-                float* drow = dst + (size_t)y * lw;
-                for (int x = 0; x < side; ++x) drow[x] += grow[x];
-            }
+            tile_acc(dev, LAT_CH, lh, lw, DIT_SIDE, DIT_SIDE, hi, wi,
+                     ut + (size_t)i * LAT_CH * DIT_SIDE * DIT_SIDE, b_gw.p, b_acc.p, b_wacc.p);
         }
+        dev.commit();
     }
 
-    for (size_t i = 0; i < (size_t)lh * lw; ++i) w_acc[i] = 1.0f / w_acc[i];
-    for (int c = 0; c < LAT_CH; ++c) {
-        const float* a = u_acc.data() + (size_t)c * lh * lw;
-        float* dst = out_u_blended + (size_t)c * lh * lw;
-        for (size_t i = 0; i < (size_t)lh * lw; ++i) dst[i] = a[i] * w_acc[i];
-    }
+    dev.begin();
+    tile_norm(dev, LAT_CH, lh, lw, b_acc.p, b_wacc.p, b_blend.p);
+    dev.commit();
+    memcpy(out_u_blended, b_blend.p, sizeof(float) * (size_t)LAT_CH * lh * lw);
 
-    for (gpu::Buf* b : {&b_lq, &b_z, &b_rects, &b_x, &b_xq, &b_xs, &b_qkv, &b_q, &b_k, &b_v,
-                        &b_attn, &b_attni, &b_attns, &b_caq, &b_caqi, &b_caqs, &b_cakv,
-                        &b_caq2, &b_cak, &b_cav, &b_caout, &b_caouti, &b_caouts, &b_x12, &b_hq,
-                        &b_hs, &b_xmod, &b_ut, &b_zca, &b_zcai, &b_zcas, &mods_gpu, &fin_gpu,
-                        &rope_cos_g, &rope_sin_g}) {
+    for (gpu::Buf* b : {&b_lq, &b_z, &b_coords, &b_x, &b_xq, &b_xs, &b_qkv, &b_q, &b_k, &b_v,
+                        &b_attn, &b_attni, &b_attns, &b_caq, &b_caqi, &b_caqs, &b_cakv, &b_caq2,
+                        &b_cak, &b_cav, &b_caout, &b_caouti, &b_caouts, &b_x12, &b_hq, &b_hs,
+                        &b_xmod, &b_ut, &b_zca, &b_zcai, &b_zcas, &b_acc, &b_wacc, &b_gw,
+                        &b_blend, &mods_gpu, &fin_gpu}) {
         if (b->ok()) dev.free_buf(*b);
     }
 }

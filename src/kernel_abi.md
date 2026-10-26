@@ -3,164 +3,165 @@
 Owner of this file: the Host Engine lane (`src/vae.cpp`, `src/dinov2.cpp`, `src/dit.cpp`,
 `src/pipeline.mm`, `tools/main.mm`, `build.sh`).
 
-Everything below is what the host code actually dispatches or reads. Shader authors
-(`shaders/*.metal`) and the weight packer (`scripts/*`) must match it, or the two sides must be
-changed together.
+Everything below is what the host code dispatches or reads today, verified against the shaders in
+`shaders/` and the packed weights produced by `scripts/export_vosr_weights.py`.
 
 ## Dispatch convention
 
 `vosr::gpu::Device::dispatch(kernel, gx, gy, gz, tx, ty, tz, params, param_bytes, {buffers...})`
 
 - `params` is bound at `[[buffer(0)]]` when `param_bytes > 0`.
-- Buffers are bound at `[[buffer(1)]]`, `[[buffer(2)]]`, ... in the listed order.
-- A `nullptr` buffer entry binds a nil buffer at that index (used for absent bias/gate/residual/cos/sin).
-- Params structs: `KArgsVaeConv2d`, `KArgsVaeNormPad`, `KArgsConvRotQuant`,
-  `KArgsGemmI8ConvRot`, `KArgsGemmF16`, `KArgsQkvPrep`, `KArgsFlashAttn` come from
-  `src/vosr_model.h`. Stage-local structs are declared at the top of each `.cpp` with identical
-  layout in the shader.
-- A residual buffer may alias the output buffer (in-place `x += ...`); a gate/bias buffer may not.
+- Buffers are bound at `[[buffer(1)]]`, `[[buffer(2)]]`, ... in the listed order; a `nullptr`
+  entry binds a nil buffer (absent bias/gate/residual/rope tables).
+- Params structs come from `src/vosr_model.h` (`KArgsVaeConv2d`, `KArgsVaeNormPad`,
+  `KArgsConvRotQuant`, `KArgsGemmI8ConvRot`, `KArgsGemmF16`, `KArgsQkvPrep`,
+  `KArgsFlashAttn`) or are declared next to their dispatcher (identical layout in the shader).
+- A residual buffer may alias the output buffer; bias/gate/rope buffers may not.
 
-## Grid / threadgroup shapes used by the host
+## Kernel map (file that dispatches it -> kernels it uses)
 
-| kernel family | grid | threads |
+| host file | kernels |
+| --- | --- |
+| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_rmsnorm_silu_f32`, `kernel_vae_conv2d_tensor_3x3_96x64`, `kernel_vae_conv2d_tensor_3x3_128x64`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_1x1_64x64`, `kernel_vae_conv2d_1x1_small`, `kernel_vae_upsample2x_pad_f16`, `kernel_vae_mid_attn`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
+| `src/dinov2.cpp` | `kernel_dino_crop_bicubic_norm`, `kernel_dino_patch_gather`, `kernel_dino_patch_embed`, `kernel_dino_cls_embed`, `kernel_strip_cls_token`, `kernel_layernorm_mul_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_gelu_quantize_i8_convrot`, `kernel_gelu_f32`, `kernel_vosr_qkv_prep_f16`, `kernel_flash_attn_nax_d64` |
+| `src/dit.cpp` | `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`, `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`, `kernel_swiglu_quantize_i8_convrot`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16`, `kernel_flash_attn_nax_d64`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
+| `src/pipeline.mm` | `kernel_bicubic_resize_rgb`, `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` |
+
+The exact parameter and buffer lists are in the header comment of each dispatcher's file.
+
+## Grid / threadgroup shapes
+
+| kernel | grid | threads |
 | --- | --- | --- |
-| `kernel_gemm_i8_convrot`, `kernel_gemm_f16` | `(ceil(n/128), ceil(rows/64), 1)` | `(128,1,1)` |
-| `kernel_vae_conv2d` | `(ceil(OW/8), ceil(OH/8), ceil(OC/32))` | `(8,8,4)` |
-| `kernel_vae_norm_pad` | `(ceil(H*W/64), 1, 1)` | `(64,1,1)` |
-| `kernel_vae_upsample2x_nearest` | `(ceil(C*4*H*W/256), 1, 1)` | `(256,1,1)` |
-| `kernel_vae_attn` | `(ceil(tokens/32), 1, 1)` | `(128,1,1)` |
-| `kernel_layer_norm`, `..._quantize_i8_convrot`, `kernel_rms_mul_add_*`, `kernel_quantize_i8_convrot`, `kernel_swiglu_quantize_i8_convrot` | `(ceil(rows/4), 1, 1)` | `(128,1,1)` |
-| `kernel_gelu`, `kernel_strip_cls_token`, `kernel_dit_final_unpatchify` | `(ceil(elems/256), 1, 1)` | `(256,1,1)` |
-| `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16` | `(ceil(tokens/64), num_heads, batch)` | `(64,1,1)` |
-| `kernel_flash_attn_nax_d64` | `(ceil(Sq/64), num_heads*batch, 1)` | `(128,1,1)` |
-| `kernel_dino_crop_bicubic_norm` | `(ceil(3*out_w*out_h/256),1,1)` per tile | `(256,1,1)` |
-| `kernel_dino_patch_embed` | `(ceil(dim/128), batch*tokens, 1)` | `(128,1,1)` |
-| `kernel_dit_x_embed` | `(ceil(dim/128), batch*tokens, 1)` | `(128,1,1)` |
-| `kernel_bicubic_resize_rgb` | `(ceil(out_w/16), ceil(out_h/8), 1)` | `(16,8,1)` |
-| `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` | `(ceil(W/64), H, C)` | `(64,1,1)` |
+| `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128` | `(ceil(n/128), ceil(rows/64), 1)` | `(128,1,1)` |
+| `kernel_vae_conv2d_tensor_3x3_96x64` / `_128x64` | `(ceil(OW/64)*OH, ceil(OC/TM), 1)`, TM = 96 / 128 | `(128,1,1)` |
+| `kernel_vae_conv2d_small_oc` | `(OH, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_conv2d_1x1_64x64` | `(ceil(N/64), ceil(OC/64), 1)` | `(128,1,1)` |
+| `kernel_vae_conv2d_1x1_small` | `(ceil(N/256), 1, 1)` | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_pad_f16` | `(PH, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_f32` | `(H, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_upsample2x_pad_f16` | `(2H+2, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_mid_attn` | `(ceil(N/32), 1, 1)` | `(128,1,1)` |
+| `kernel_gaussian_weights_2d` | `(th, 1, 1)` | `(256,1,1)` |
+| `kernel_tile_accumulate` | `(C, th, 1)` | `(128,1,1)` |
+| `kernel_tile_normalize` | `(C, 1, 1)` | `(256,1,1)` |
+| `kernel_layernorm_*`, `kernel_rms_mul_add_*`, `kernel_quantize_i8_convrot`, `kernel_swiglu_quantize_i8_convrot`, `kernel_gelu_*` | `(rows, 1, 1)` | `(256,1,1)` |
+| `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16` | `(tokens, ceil(heads/4), batch)` | `(128,1,1)` |
+| `kernel_flash_attn_nax_d64` | `(ceil(Sq/64), heads, batch)` | `(128,1,1)` |
+| `kernel_dino_crop_bicubic_norm` | `(tiles, 448, 1)` | `(448,1,1)` |
+| `kernel_dino_patch_gather`, `kernel_strip_cls_token` | `(tiles*1024, 1, 1)` | `(128,1,1)` |
+| `kernel_dino_patch_embed` | `(ceil(tiles*1024/64), 1, 1)` | `(128,1,1)` |
+| `kernel_dino_cls_embed` | `(tiles, 1, 1)` | `(256,1,1)` |
+| `kernel_dit_x_embed` | `(ceil(rows/32), 1, 1)` | `(128,1,1)` |
+| `kernel_dit_final_unpatchify` | `(ceil(rows/64), 1, 1)` | `(128,1,1)` |
+| `kernel_bicubic_resize_rgb` | `(HO, 1, 1)` | `(256,1,1)` |
+| `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` | `(H, 1, 1)` | `(256,1,1)` |
 
-## Kernel signatures
+## Host-side constraints that come from the kernels
 
-The authoritative per-kernel parameter/buffer lists live in the header comment block of the file
-that dispatches them:
+- **VAE 3x3 convs** use the tensor instantiations only when `stride == 1`, `IC % 32 == 0` and
+  `OC` is a multiple of the TM tile (`96` or `128`): the kernel views the padded input with an
+  innermost stride equal to `p.stride`, and the tensor units need contiguous rows; and it clamps
+  rather than masks out-of-range output channels, so a partial channel tile would write garbage.
+  Everything else (the `IC = 3` encoder input, the `OC = 3` decoder output, the stride-2
+  downsamplers) uses `kernel_vae_conv2d_small_oc` with an F32 `[OC][IC][KH*KW]` weight copy.
+- **VAE 1x1 convs** use `kernel_vae_conv2d_1x1_64x64` when `OC % 64 == 0` (that kernel reads F32
+  `[OC][IC]`), otherwise `kernel_vae_conv2d_1x1_small`.
+- The 3x3 tensor kernels read the packed tap-major F16 weight directly; no repack pass is needed.
+- The 2x upsample kernel emits `[C][2H+2][2W+2]` with a 1 px zero border, so the following conv
+  declares pads `(1,1,1,1)` with `IH/IW = 2H/2W` to match `PH/PW`.
+- The DiT shaders implement the 64 latent pixel training tile only (`Sq = Sk = 1024`); the
+  cross-attention kernel indexes its q and kv rows with a single token count. `src/pipeline.mm`
+  therefore fixes the DiT tile at 64 latent px and pads smaller inputs up to it (warning + crop
+  of the final image back to the unpadded extent).
+- `--noise-file` is required for bit-exact noise parity: the host RNG is splitmix64 + Box-Muller,
+  not torch's Philox stream.
 
-- `src/vae.cpp` - `kernel_vae_conv2d`, `kernel_vae_norm_pad`, `kernel_vae_upsample2x_nearest`, `kernel_vae_attn`
-- `src/dinov2.cpp` - `kernel_dino_crop_bicubic_norm`, `kernel_dino_patch_embed`, `kernel_layer_norm`,
-  `kernel_layer_norm_quantize_i8_convrot`, `kernel_gemm_i8_convrot`, `kernel_gemm_f16`, `kernel_gelu`,
-  `kernel_quantize_i8_convrot`, `kernel_strip_cls_token`, `kernel_vosr_qkv_prep_f16`,
-  `kernel_flash_attn_nax_d64`
-- `src/dit.cpp` - `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`,
-  `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`,
-  `kernel_swiglu_quantize_i8_convrot`, `kernel_vosr_qkv_prep_f16`,
-  `kernel_vosr_ca_qkv_prep_f16`, `kernel_gemm_i8_convrot`
-- `src/pipeline.mm` - `kernel_bicubic_resize_rgb`, `kernel_wavelet_blur_h`,
-  `kernel_wavelet_blur_v_combine`
+## Two shader bugs the host works around (both still present)
+
+1. `kernel_layernorm_mul_quantize_i8_convrot` (`shaders/convrot_gemm.metal`) accumulates the
+   variance with `s2 += (v[j] - mean)^2` **outside** its `if (active)` guard, so every inactive
+   thread adds `16 * mean^2`. With `k = 1024` and 96 of 256 threads active the resulting `rstd`
+   is far too small (measured scale ratio 0.76 .. 0.96 against the exact value). The host runs
+   `kernel_layernorm_mul_f32` and then `kernel_quantize_i8_convrot` instead
+   (`layernorm_quant_workaround` in `src/dinov2.cpp`).
+2. `kernel_dino_patch_embed` (`shaders/dit_attn.metal`) runs `op.run(at, tw, acc)` without
+   slicing `tw` by the column block, so every threadgroup with `tg.y > 0` recomputes columns
+   0..127 while adding the bias/pos of its own block. The host drives one dispatch per 128 column
+   block and offsets the weight/bias/pos/dst pointers by that block
+   (`patch_embed_weight_padded` / `patch_embed` in `src/dinov2.cpp`).
+
+Both workarounds are exact and can be removed once the shaders slice/guard correctly.
 
 ## Packed weight contract
 
-One `.safetensors` file. Names are validated against the upstream checkpoints
-(`Qwen-Image-vae-2d/diffusion_pytorch_model.safetensors`, `dinov2_vitl14_pretrain.pth`,
-`VOSR2/checkpoints/ema_model.safetensors`): every name the host reads maps to a real upstream
-tensor through the transforms below.
+One `.safetensors` file, produced by `scripts/export_vosr_weights.py`; names/dtypes below are what
+the host reads. W8A8 tensors are `I8` with a per-output-channel F32 scale named
+`<weight>_scale` (the host also accepts `<weight>.scale` and `<stem>.scale`).
 
-Weight scales for W8A8 tensors are separate F32 `[n]` tensors named `<weight>.scale`
-(also accepted: `<stem>.scale`, `<stem>_scale` with `<stem>` = name without `.weight`).
+### VAE (prefix `vae.`, folded by the packer)
 
-### VAE (184 tensors, prefix `vae.`)
+- 3x3 convs: `F16 [9][OC][IC]` (tap major, tap = `ky*3 + kx`); 1x1 convs: `F16 [OC][IC]`
+- biases `F32 [OC]`, RMSNorm2D gammas `F32 [C]` (`*.norm1.gamma`, `*.norm2.gamma`,
+  `*.norm_out.gamma`, attention `*.norm.gamma`)
+- `vae.encoder.conv_out` already carries `quant_conv[:16]` and `(z - mean) / std`
+- `vae.post_quant_conv` already carries `z * std + mean`
+- paths: `encoder.conv_in`, `encoder.down_blocks.{0,1,3,4,6,7,9,10}`,
+  `encoder.down_blocks.{2,5,8}.resample.1`, `encoder.down_blocks.{3,6}.conv_shortcut`,
+  `encoder.mid_block.{resnets.0,resnets.1,attentions.0}`, `encoder.norm_out.gamma`,
+  `encoder.conv_out`, `post_quant_conv`, `decoder.conv_in`, `decoder.mid_block.*`,
+  `decoder.up_blocks.{0..3}.resnets.{0,1,2}`, `decoder.up_blocks.1.resnets.0.conv_shortcut`,
+  `decoder.up_blocks.{0,1,2}.upsamplers.0.resample.1`, `decoder.norm_out.gamma`,
+  `decoder.conv_out`
+- channel map (verified against the checkpoint): decoder `up_blocks.1.resnets.0` is
+  `192 -> 384` (only rank-changing resblock with a `conv_shortcut`), `up_blocks.2.resnets.*` are
+  `192 -> 192`, `up_blocks.3.resnets.*` are `96 -> 96`
 
-| group | packed name | dtype | shape |
-| --- | --- | --- | --- |
-| conv 3x3 | `vae.<path>.weight` | F16 | `[KH*KW][OC][IC]`, index `(kh*KW+kw)*OC*IC + oc*IC + ic` |
-| conv 1x1 | same | F16 | `[1][OC][IC]` |
-| every bias | `vae.<path>.bias` | F32 | `[OC]` |
-| RMSNorm2D | `vae.<path>.norm{,1,2}.gamma` / `norm_out.gamma` | F32 | `[C]` |
+### DINOv2 blocks 0..17 (prefix `dino.`)
 
-Paths: `encoder.conv_in`, `encoder.down_blocks.{0,1,3,4,6,7,9,10}` (resblocks),
-`encoder.down_blocks.{2,5,8}.resample.1` (downsample, ZeroPad2d((0,1,0,1)) + 3x3 stride 2),
-`encoder.down_blocks.{3,6}.conv_shortcut`, `encoder.mid_block.resnets.{0,1}`,
-`encoder.mid_block.attentions.0.{norm.gamma,to_qkv.weight,to_qkv.bias,proj.weight,proj.bias}`,
-`encoder.norm_out.gamma`, `encoder.conv_out`, `post_quant_conv`, `decoder.conv_in`,
-`decoder.mid_block.*`, `decoder.up_blocks.{0..3}.resnets.{0,1,2}`,
-`decoder.up_blocks.1.resnets.0.conv_shortcut`,
-`decoder.up_blocks.{0,1,2}.upsamplers.0.resample.1`, `decoder.norm_out.gamma`, `decoder.conv_out`.
-
-Folds the packer must apply:
-
-- `encoder.conv_out` is `Conv2d(384 -> 16, 3x3)`: take `quant_conv[:, :16] @ conv_out.weight`
-  and scale rows by `1 / latents_std[c]`; bias becomes
-  `(quant_conv.bias[:16] + quant_conv[:16] @ conv_out.bias - latents_mean) / latents_std`.
-  The host then produces the normalised latent directly (posterior `mode()`).
-- `post_quant_conv` is `Conv2d(16 -> 16, 1x1)` with `z * latents_std + latents_mean` folded
-  (weight rows scaled by `latents_std`, bias `post_quant_conv.bias + post_quant_conv @ latents_mean`).
-- `encoder.conv_out.weight` is stored F16, so the fold is rounded once, at pack time.
-
-### DINOv2 (prefix `dino.`)
-
-- `dino.cls_token` F32 `[1024]`
-- `dino.pos_embed` F32 `[1025][1024]` - already bicubically interpolated from 37x37 to 32x32
-  (`interpolate_pos_encoding`, `align_corners=False`, antialias off because patch 14 <= 16).
-- `dino.patch_embed.weight` F16 `[1024][588]` (PyTorch `[1024,3,14,14]` flattened per output channel),
+- `dino.pos_embed_448` F32 `[1025][1024]` (already bicubically resampled to the 32x32 patch grid,
+  with `cls_token` added to row 0), `dino.patch_embed.weight` F32 `[1024][588]`,
   `dino.patch_embed.bias` F32 `[1024]`
-- `dino.blocks.{0..17}.norm{1,2}.weight/.bias` F32 `[1024]` (DINOv2 LayerNorm has a bias)
-- `dino.blocks.{0..17}.attn.qkv.weight` I8 (or F16) `[3072][1024]` + `.scale`, `.attn.qkv.bias` F32 `[3072]`
-- `dino.blocks.{0..17}.attn.proj.weight` I8/F16 `[1024][1024]` + `.scale`, `.bias` F32
-  - with `ls1.gamma` folded into the rows (`W *= ls1[:,None]`)
-- `dino.blocks.{0..17}.mlp.fc1.weight` I8/F16 `[4096][1024]` + `.scale`, `.bias` F32
-- `dino.blocks.{0..17}.mlp.fc2.weight` I8/F16 `[1024][4096]` + `.scale`, `.bias` F32
-  - with `ls2.gamma` folded into the rows
-- `dino.norm.weight/.bias` F32 `[1024]` (final LayerNorm, eps 1e-6)
+- `dino.blocks.{b}.norm1.weight`, `norm2.weight` F32 `[1024]` (no bias: folded)
+- `attn.qkv.weight` I8/F16 + `_scale`, `attn.qkv.bias` (carries `W @ norm1.bias`),
+  `attn.proj.weight` + `_scale` (`ls1` folded into rows), `attn.proj.bias` (`* ls1`),
+  `mlp.fc1.weight` + `_scale`, `mlp.fc1.bias` (carries `W @ norm2.bias`),
+  `mlp.fc2.weight` + `_scale` (`ls2` folded), `mlp.fc2.bias` (`* ls2`)
+- there is no `dino.norm.*`: DINOv2-L has 24 blocks and `layer_dinov2b_list = [17]` selects the
+  block-17 output, so `venc.norm` is never applied (verified against the reference taps)
+- `dino.blocks.0.attn.qkv.weight` dtype selects the mode: `I8` = W8A8 ConvRot, `F16` = FP16
 
-`dino.blocks.0.attn.qkv.weight` dtype selects the whole DINOv2 mode: `I8` = W8A8 ConvRot,
-`F16` = FP16 weights with F32 activations.
+### DiT (prefix `dit.`, W8A8 required)
 
-DiT-side head applied to the DINOv2 features (also read from this file):
-`dit.layer_norm.weight/.bias` (LayerNorm 1024, eps 1e-5) and `dit.mlp_ca.fc1` `[4608][1024]`,
-`dit.mlp_ca.fc2` `[1536][4608]` (+ `.scale`, biases F32), tanh-approx GELU between them.
+- `dit.x_embedder.weight` F32 `[1536][128]`, `.bias`; `dit.final_layer.linear.weight` F32
+  `[64][1536]`, `.bias`; `dit.feat_rope.cos`, `.sin` F32 `[1024][64]`
+- `dit.layer_norm.weight` F32 (bias folded into `dit.mlp_ca.fc1.bias`, eps 1e-5);
+  `dit.mlp_ca.fc{1,2}.weight` I8 + `_scale`, `.bias`
+- per block: `attn.qkv`, `attn.proj`, `cross_attn.q_linear`, `cross_attn.kv_linear` (k rows then
+  v rows), `cross_attn.proj`, `mlp.w12`, `mlp.w3` (I8 + `_scale`) with their `.bias`; `attn.q_norm`
+  / `attn.k_norm` / `cross_attn.q_norm` / `cross_attn.k_norm` F32 `[64]`; `t1_f0_msa`, `t1_f1_msa`,
+  `t1_gate_msa`, `t1_f0_mlp`, `t1_f1_mlp`, `t1_gate_mlp` F32 `[1536]`; multi-step extra
+  `scale_shift_table`, `norm1.weight`, `norm2.weight`
+- `dit.final_layer.t1_f0`, `t1_f1` F32 `[1536]`; multi-step extra `t_embedder.mlp.{0,2}`,
+  `t_block.1`, `adaLN_modulation.1`, `norm_final.weight`
+- `t1_*` = the fused modulation at `t = 1.0`: `f0 = norm_weight * (1 + scale)`, `f1 = shift`,
+  `gate` as-is. If they are missing the host builds the same values from `t_embedder` /
+  `t_block` / `scale_shift_table` / `adaLN_modulation`.
 
-### DiT (prefix `dit.`, W8A8 only)
+## Measured parity and speed (M5 Max, `build/test_ref` taps, 512x512 single tile)
 
-The host aborts if `dit.blocks.0.attn.qkv.weight` is not `I8`.
+| tap | rel-L2 | note |
+| --- | --- | --- |
+| `vae_enc_latent.bin` | 1.78e-2 | F16 conv activations (shader design) |
+| `dino_z_ca.bin` | 1.86e-2 | W8A8 ConvRot |
+| `dit_u_out.bin` | 2.84e-3 | W8A8 ConvRot |
+| `sr_latent.bin` | 6.2e-3 | |
+| `vae_dec_rgb.bin` | 3.38e-2 | F16 conv activations; output Pearson r = 0.9985 vs reference |
 
-- `dit.x_embedder.proj.weight` F16 `[1536][128]` (PyTorch `[1536,32,2,2]`, index
-  `((c*2)+kh)*2+kh'`), `dit.x_embedder.proj.bias` F32 `[1536]`
-- `dit.final_layer.linear.weight` F16 `[64][1536]`, `.bias` F32 `[64]`
-- `dit.feat_rope.cos`, `dit.feat_rope.sin` F32 `[1024][64]` (only used when the tile is 64 latent px;
-  other tile sizes get host-generated tables with the same `_get_dynamic_rope` positions)
-- per block (`dit.blocks.{0..35}`):
-  - `attn.qkv.weight` I8 `[4608][1536]` + `.scale`, `.bias` F32 `[4608]`
-  - `attn.proj.weight` I8 `[1536][1536]` + `.scale`, `.bias` F32
-  - `attn.q_norm.weight`, `attn.k_norm.weight` F32 `[64]`
-  - `cross_attn.q_linear.weight` I8 `[1536][1536]` + `.scale`, `.bias` F32
-  - `cross_attn.kv_linear.weight` I8 `[3072][1536]` + `.scale`, `.bias` F32
-    - k rows first, then v rows (`torch.cat([k_linear.weight, v_linear.weight], 0)`, same for bias)
-  - `cross_attn.proj.weight` I8 `[1536][1536]` + `.scale`, `.bias` F32
-  - `cross_attn.q_norm.weight`, `cross_attn.k_norm.weight` F32 `[64]`
-  - `mlp.w12.weight` I8 `[8192][1536]` + `.scale`, `.bias` F32
-  - `mlp.w3.weight` I8 `[1536][4096]` + `.scale`, `.bias` F32
-  - `t1_f0_msa`, `t1_f1_msa`, `t1_gate_msa`, `t1_f0_mlp`, `t1_f1_mlp`, `t1_gate_mlp` F32 `[1536]`
-  - multi-step only: `scale_shift_table` F32 `[6][1536]`, `norm1.weight`, `norm2.weight` F32 `[1536]`
-- `dit.final_layer.t1_f0`, `dit.final_layer.t1_f1` F32 `[1536]`
-- multi-step only: `dit.t_embedder.mlp.{0,2}.weight/.bias`, `dit.t_block.1.weight/.bias`,
-  `dit.final_layer.adaLN_modulation.1.weight/.bias`, `dit.final_layer.norm_final.weight`
+Set `VOSR_DUMP_DIR=<dir>` to also write the intermediate taps used above
+(`dino_input_448.bin`, `dino_layer17.bin`, `dit_x_embed.bin`, block-0 taps, ...).
 
-`t1_*` tensors are the fused modulation at `t = 1.0`:
-`shift, scale, gate = scale_shift_table + t_block(t_embedder(1.0)).reshape(6, 1536)` and
-`f0 = norm_weight * (1 + scale)`, `f1 = shift`, `gate` as-is. For the final layer
-`shift, scale = adaLN_modulation(c).chunk(2)` and `f0 = norm_final_weight * (1 + scale)`,
-`f1 = shift`. If the `t1_*` tensors are absent the host builds the same values on the CPU.
-
-## Reference parity notes
-
-- VAE tiling reproduces `tiled_vae.py` exactly (verified against it): `_make_tile_grid`,
-  `_gaussian_weights` (`var = 0.01`, rows divided by `tile_h`, cols by `tile_w`), `_pad_to_multiple`
-  reflect padding, `_tile_params` order of the size/overlap caps, blend `acc / wacc`.
-- The encoder normalises with `posterior.mode()`; no sampling per tile.
-- DINOv2 crops the *clamped* pixel rect per tile and resizes the whole crop to 448x448
-  (not a 1:1 window), matching `get_venc_features` per tile in `inference_vosr_onestep.py`.
-- `--noise-file` is required for bit-exact noise parity (torch's Philox stream is not reproduced).
-- The wavelet fix follows `wavelet_color_fix`: target quantised to 8 bit, `sigma = 5`,
-  OpenCV ksize for a float image `cvRound(5*4*2+1)|1 = 41` (radius 20), `BORDER_REFLECT_101`,
-  `out = clamp(source_low + (target - target_low), 0, 1)`. The source is resized with the GPU
-  bicubic kernel instead of PIL LANCZOS, so that stage is not bit-exact.
-  Note the radius (20) can exceed the image size for very small outputs: the shader must clamp the
-  reflect-101 mirror indices (same convention as `pad_reflect` in `src/vae.cpp`).
+Stage times for a 512x512 single tile run: VAE encode 260 ms, DINOv2 + mlp_ca 32 ms, DiT 80 ms,
+VAE decode 50 ms, wavelet 1.3 ms (423 ms of GPU stages, 0.5 s wall). 1280x1280 (9 tiles) 2.0 s.
+512 -> 2048 (4x, 25 tiles) 18.8 s; the remaining cost is dominated by the three stride-2
+downsample convs, which have no tensor-unit path yet, and by the 1536 px VAE tile.
