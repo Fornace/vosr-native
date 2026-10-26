@@ -2,9 +2,13 @@
 #include "gpu.h"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <array>
 #include <mutex>
+#include <vector>
+#include <string>
 #include <unordered_map>
 
 namespace vosr::gpu {
@@ -16,8 +20,7 @@ struct RegEntry {
 };
 
 struct Impl {
-    id<MTLDevice> device = nil;
-    id<MTLCommandQueue> queue = nil;
+    id<MTLDevice> device = nil;    id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
     id<MTLCommandBuffer> cmd = nil;
     id<MTLComputeCommandEncoder> enc = nil;
@@ -25,8 +28,19 @@ struct Impl {
     std::map<uintptr_t, RegEntry> bufreg;
     std::mutex mutex;
     bool has_dispatched_in_enc = false;
+    // Opt-in GPU timing (VOSR_PROFILE=<substr>[,<substr>...] or "all"): the command buffer is
+    // split *only* around dispatches whose name matches, so those kernels are timed by
+    // commandBuffer.GPUStartTime/GPUEndTime inside an otherwise untouched encoder stream.
+    // Everything else keeps batching into one command buffer, so the GPU clock state is the one
+    // of a normal run. Reports min / mean over all timed instances.
+    bool profile = false;
+    std::vector<std::string> profile_filters;
+    std::string profile_label;
+    std::string pending_name;
+    std::map<std::string, std::array<double, 3>> profile_sums;  // name -> {sum, min, count}
 };
 
+static Impl* g_impl = nullptr;
 Device::Device() = default;
 Device::~Device() { delete impl_; }
 
@@ -38,6 +52,20 @@ bool Device::init(const std::string& metallib_path) {
         return false;
     }
     impl_->queue = [impl_->device newCommandQueueWithMaxCommandBufferCount:64];
+    const char* prof = getenv("VOSR_PROFILE");
+    if (prof && prof[0] && prof[0] != '0') {
+        const std::string spec(prof);
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            const size_t comma = spec.find(',', pos);
+            const std::string one = spec.substr(pos, comma == std::string::npos ? comma : comma - pos);
+            if (!one.empty()) impl_->profile_filters.push_back(one);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        impl_->profile = !impl_->profile_filters.empty();
+    }
+    g_impl = impl_;
     NSError* err = nil;
     NSString* libPath = [NSString stringWithUTF8String:metallib_path.c_str()];
     NSURL* libURL = [NSURL fileURLWithPath:libPath];
@@ -119,8 +147,7 @@ Buf Device::wrap(const void* page_aligned_ptr, size_t bytes) {
     return b;
 }
 
-static id<MTLComputePipelineState> get_pipeline(Impl* im, const std::string& kernel) {
-    auto it = im->pipelines.find(kernel);
+static id<MTLComputePipelineState> get_pipeline(Impl* im, const std::string& kernel) {    auto it = im->pipelines.find(kernel);
     if (it != im->pipelines.end()) return it->second;
     NSString* name = [NSString stringWithUTF8String:kernel.c_str()];
     id<MTLFunction> fn = [im->library newFunctionWithName:name];
@@ -137,6 +164,51 @@ static id<MTLComputePipelineState> get_pipeline(Impl* im, const std::string& ker
     }
     im->pipelines[kernel] = ps;
     return ps;
+}
+
+static bool profile_match(Impl* im, const std::string& kernel) {
+    for (const auto& f : im->profile_filters) {
+        if (f == "all" || kernel.find(f) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Ends the encoder, commits, waits and books the GPU time against pending_name.
+static void flush_and_time(Impl* im, double* wall_ms, double* gpu_ms) {
+    if (im->enc) {
+        [im->enc endEncoding];
+        im->enc = nil;
+    }
+    if (!im->cmd) {
+        if (wall_ms) *wall_ms = 0.0;
+        if (gpu_ms) *gpu_ms = 0.0;
+        return;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    id<MTLCommandBuffer> cmd = im->cmd;
+    im->cmd = nil;
+    im->has_dispatched_in_enc = false;
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    auto t1 = std::chrono::steady_clock::now();
+    const double wall = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double gs = cmd.GPUStartTime;
+    const double ge = cmd.GPUEndTime;
+    const double gpu = (ge > gs && gs > 0.0) ? (ge - gs) * 1000.0 : wall;
+    if (!im->pending_name.empty()) {
+        auto& e = im->profile_sums[im->pending_name];
+        e[0] += gpu;
+        e[1] = (e[2] == 0.0 || gpu < e[1]) ? gpu : e[1];
+        e[2] += 1.0;
+        im->pending_name.clear();
+    }
+    if (cmd.error) {
+        fprintf(stderr, "vosr::gpu: command buffer error: %s\n",
+                cmd.error.localizedDescription.UTF8String);
+        abort();
+    }
+    if (wall_ms) *wall_ms = wall;
+    if (gpu_ms) *gpu_ms = gpu;
 }
 
 void Device::begin() {
@@ -174,6 +246,18 @@ void Device::dispatch(const std::string& kernel,
         impl_->cmd = [impl_->queue commandBuffer];
         impl_->enc = [impl_->cmd computeCommandEncoder];
         impl_->has_dispatched_in_enc = false;
+    }
+    const bool timed = impl_->profile && profile_match(impl_, kernel);
+    if (timed) {
+        char shape[128];
+        snprintf(shape, sizeof(shape), " g%ux%ux%u t%ux%ux%u", gx, gy, gz, tx, ty, tz);
+        double w = 0.0, g = 0.0;
+        flush_and_time(impl_, &w, &g);   // closes the previous group (records pending_name)
+        impl_->cmd = [impl_->queue commandBuffer];
+        impl_->enc = [impl_->cmd computeCommandEncoder];
+        impl_->has_dispatched_in_enc = false;
+        impl_->pending_name =
+            (impl_->profile_label.empty() ? kernel : impl_->profile_label + "/" + kernel) + shape;
     }
     if (barrier_before && impl_->has_dispatched_in_enc) {
         [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -223,26 +307,27 @@ void Device::dispatch(const std::string& kernel,
 
 void Device::commit() {
     std::lock_guard<std::mutex> lk(impl_->mutex);
-    if (impl_->enc) {
-        [impl_->enc endEncoding];
-        impl_->enc = nil;
-    }
-    if (!impl_->cmd) return;
-    auto t0 = std::chrono::steady_clock::now();
-    id<MTLCommandBuffer> cmd = impl_->cmd;
-    impl_->cmd = nil;
-    impl_->has_dispatched_in_enc = false;
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    auto t1 = std::chrono::steady_clock::now();
-    last_wall_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    double gs = cmd.GPUStartTime;
-    double ge = cmd.GPUEndTime;
-    last_gpu_ms_ = (ge > gs && gs > 0.0) ? (ge - gs) * 1000.0 : last_wall_ms_;
-    if (cmd.error) {
-        fprintf(stderr, "vosr::gpu: command buffer error: %s\n", cmd.error.localizedDescription.UTF8String);
-        abort();
-    }
+    double wall = 0.0, gpu = 0.0;
+    flush_and_time(impl_, &wall, &gpu);
+    last_wall_ms_ = wall;
+    last_gpu_ms_ = gpu;
 }
+
+void Device::set_profile_label(const char* label) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->profile_label = label ? label : "";
+}
+
+void Device::dump_profile() {
+    // deliberately not thread safe: the pipeline is single threaded
+    if (!g_impl || !g_impl->profile) return;
+    fprintf(stderr, "vosr::gpu profile (min / mean over instances, ms)\n");
+    for (auto& kv : g_impl->profile_sums) {
+        fprintf(stderr, "  %-58s %8.3f min %8.3f mean  %5d x\n", kv.first.c_str(), kv.second[1],
+                kv.second[0] / kv.second[2], (int) kv.second[2]);
+    }
+    g_impl->profile_sums.clear();
+}
+
 
 } // namespace vosr::gpu

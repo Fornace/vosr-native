@@ -40,6 +40,12 @@ public:
     void barrier();
     void commit();
 
+    // Opt-in (VOSR_PROFILE=1) per-dispatch GPU timing: every dispatch gets its own command
+    // buffer so commandBuffer.GPUStartTime/GPUEndTime measures exactly that kernel. Off by
+    // default; dispatch/commit behave exactly as before when VOSR_PROFILE is unset.
+    void set_profile_label(const char* label);
+    static void dump_profile();
+
     double last_wall_ms() const { return last_wall_ms_; }
     double last_gpu_ms() const { return last_gpu_ms_; }
     size_t allocated_bytes() const;

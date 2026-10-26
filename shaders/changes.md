@@ -1,4 +1,193 @@
-# shader changes (Subagent 5: Metal 4.1 kernel optimization)
+# shader changes
+
+# Subagent A audit (three shader files, Metal 4.1, 2026-10-26)
+
+Scope: `shaders/convrot_gemm.metal`, `shaders/dit_attn.metal`, `shaders/vae_ops.metal`, measured on
+the M5 Max (40 GPU cores) through the real pipeline and real checkpoints.
+
+## Measurement instrument
+
+`src/gpu.mm` gained an opt-in per-dispatch GPU timer, `VOSR_PROFILE=<substr>[,<substr>...]|all`.
+It splits the command buffer only around dispatches whose kernel name matches and books
+`commandBuffer.GPUStartTime/GPUEndTime` against them, reporting min and mean per kernel and launch
+shape. Unset, `dispatch`/`commit` behave exactly as before. Everything below was measured with it;
+the panel is `VOSR_PROFILE=all`.
+
+Two caveats that shaped the numbers reported here:
+
+* Absolute numbers move by 2x to 3x with GPU load. Other sessions benchmark this Mac concurrently
+  (`~/works/scratch/vae-audit/bonly/build/vosr-native` was observed running your shaders without
+  `fornace-gpu-lock`). Only interleaved A/B runs under `fornace-gpu-lock` are quoted as ratios.
+* `MTLCounterSampleBuffer` timestamp sampling is not supported on this device
+  (`AGXG17XFamilyComputeContext ... not supported on this device`), so per-dispatch timing has to
+  split command buffers, which is why it is opt-in.
+
+## Findings
+
+### 1. `kernel_vae_conv2d_small_oc` with IC = 3 is three orders of magnitude off peak
+Grid `(ceil(OW/256), OH, OC)` gives one output channel per threadgroup, so the 3x3x3 input
+neighbourhood is re-read for every one of the 96 output channels, and each of the 27 taps is a
+separate scalar `half` load with a plane-sized stride (`PH*PW`) between taps of different channels.
+679 M MAC (512x512x96x3x3x3) take ~2.0 ms, i.e. 0.34 TMAC/s, against ~7 TMAC/s of FP32 FMA
+throughput. Every output channel per thread would remove the 96-fold re-read (96 accumulators, 27
+input values, weights broadcast from threadgroup memory), which is roughly 11x fewer instructions.
+Not implemented here; it is a self-contained rewrite of one kernel and no other shape uses it.
+
+### 2. The 3x3 tensor conv is bound by TN = 64 and by the tile row count, not by the tap loop
+Measured min GPU time, one dispatch (X, `-u 1` unless noted):
+
+| shape | 96x64 | 128x64 |
+|---|---|---|
+| 512² IC 96 OC 96 | 24 TF/s | 12.7 TF/s |
+| 256² IC 96 OC 192 | 21.6 | 14.7 |
+| 128² IC 192 OC 384 | 16.6 | 14.9 |
+| 64² IC 384 OC 384 | 11.9 | 11.6 |
+
+`TM = 128` with `OC = 96` executes 128 rows and uses 96: 33% of the tensor work is thrown away, and
+it costs 42% wall time, so the host rule "OC multiple of 96 uses the 96 row instantiation" is
+correct and `192 = 2 x 96`, `384 = 4 x 96` are both exact. `96x64` also beats `128x64` at
+`OC = 384`, where both are exact (4 x 96 vs 3 x 128), because the 96 row tile gives 24 rows per
+simdgroup instead of 32. There is no left-over waste for `OC = 192` to reclaim; the remaining lever
+on this kernel is staging A and B into threadgroup memory with a double buffer, not the tile shape.
+
+### 3. Batching the DiT to B = 8 costs 2.5x per tile, and the swizzle recovers part of it
+The dispatch order is x fastest, so an unswizzled `(ceil(n/TN), ceil(rows/TM))` grid puts one whole
+row of N tiles on the GPU at a time. The 40 core wave then shares a single activation panel and
+streams every weight block, so the weight matrix is re-read `ceil(rows/TM)` times per GEMM: at
+`rows = 8192` (B = 8) that is 128 reads of 7 MB for the qkv GEMM, against 16 reads at B = 1.
+Measured per tile on the real 2K run: 69.1 ms of DiT GEMM per tile at B = 8 against 27.7 ms at
+B = 1, a 2.5x loss of efficiency for identical work, which is the effect reported as "B = 8 is
+slower per tile than B = 1".
+
+`convrot_swizzle` maps the linear tile id onto 8 x 5 super tiles (40 tiles = one wave), so a wave
+covers 8 activation panels and 5 weight panels and the weight re-read count at `rows = 8192` drops
+from 128 to 16. Interleaved A/B, alternating whole runs inside one GPU lock:
+
+| GEMM (rows = 8192) | unswizzled | swizzled |
+|---|---|---|
+| n = 1536 | 0.428 ms | 0.377 ms |
+| n = 3072 | 2.690 | 2.482 |
+| n = 4608 | 3.101 | 2.842 |
+| n = 8192 | 2.846 | 2.565 |
+| total | 9.065 | 8.266 (-8.8%) |
+
+At `rows = 1024` (B = 1) the same A/B is neutral (1.887 vs 1.918 ms, within the noise of a shared
+GPU), so the change is kept for the batched path it helps. The mapping was checked to be a
+bijection (every output tile produced exactly once) for the 26 launch shapes the pipeline uses,
+including the partial last group when `rows` is not a multiple of `8 * 64` and the `nN % 5` tail.
+
+The remainder of the B = 8 penalty is not in these kernels. `rows = 8192` makes each DiT GEMM write
+a `8192 x 4608` F32 output (151 MB) that the next quantize kernel reads straight back, so a block
+moves roughly 1.2 GB of intermediates on top of its 0.6 GFLOP. That is the host data flow (F32
+activations, no fused epilogue), not a shader tiling decision.
+
+### 4. The H256 lane butterfly was a divergent switch
+`convrot_h4_lanes` selected one of four sums with `switch (digit)` where `digit = lane & 3`, so
+every arm executed under a mask for a quarter of the lanes each, after four `simd_shuffle` calls
+per value. Row `d` of H4 is all ones except a single -1 at column `3 - d`, so
+
+    h[d] = (a + b + c + d) - 2 * x[3 - d]
+
+which is one 4 lane total (two xor shuffles), one fetch of `x[lane ^ 3*S]` (one shuffle), one FMA,
+and no branch. Verified numerically identical to the old expression at fp32 rounding
+(max |old - new| = 3.8e-6 on a 256 point transform) and it moves every quantize kernel in the tree.
+
+### 5. The quantize family is latency bound, not thread-occupancy bound
+`kernel_quantize_i8_convrot` at `k = 1536` fills 96 of 256 threads (6 blocks of 256 values, one
+lane group each) and at `k = 1024` only 64. Repacking to 16 lane groups of 16 lanes lets
+`16 / ceil(k/256)` rows share a threadgroup with every thread busy (4 rows at k = 1024, 2 at
+k = 1536), the same grid `(rows, 1, 1)` with surplus threadgroups returning immediately.
+Measured: neutral (k = 1536 quantize 0.090 to 0.092 ms, k = 1024 layernorm 0.170 to 0.188 ms across
+runs of one build, i.e. inside the noise). The family moves 7.9 MB at ~110 GB/s with
+`k = 1536, rows = 1024` while a plain streaming kernel on this GPU reaches ~240 GB/s, and neither
+more rows per threadgroup nor more rows per thread (the unused `_mr2`/`_mr4` variants left in the
+file by an earlier pass) changes that. The change is kept for the smaller launch and the fully
+occupied threadgroups, not as a speedup.
+
+### 6. `kernel_vae_mid_attn`: a register softmax is impossible, and the tile made five passes
+The tensor unit destination fragment of the 32 x 64 score tile gives a lane **two** query rows
+(`q` and `q + 16`) times 8 keys, and the 8 lanes that share a query are
+`{g & 3} x {simdgroup 0, 1}`, i.e. they span two simdgroups. A `simd_shuffle` row reduction is
+therefore impossible for this fp32 fragment (dumped with a throwaway kernel, the map is in the
+commit message of this file). The online softmax keeps its second, independent thread assignment
+(this thread owns query `tid / 4` and keys `(tid % 4) + 4k`), but the tile no longer makes five
+passes through threadgroup memory per key block: the scaled score tile is never written back, and
+the transpose staging reuses the P tile, so a threadgroup needs 8.3 KB instead of 16.3 KB and the
+score accumulators are not zeroed (the S matmul uses `mode::multiply`).
+
+### 7. `kernel_flash_attn_nax_d64` is already in the intended shape
+Q is pre-scaled by `p.scale * M_LOG2E_F` when it is staged to `sq`, the K/V sweep uses
+`fast::exp2` on `S - m` in the log2 domain, and `P*V` reuses the rounded half `pf` values that the
+row sum used. There is no `exp` and no per-block rescale of the score tile left to hoist. Measured
+46 TF/s for the fp16 matmuls (72 dispatches on `Sq = Sk = 1024`, 24 heads) and 11.9 ms per 512 tile,
+which is 9% of the pipeline.
+
+## Changes
+
+`shaders/convrot_gemm.metal`
+
+* `convrot_h4_lanes<S>`: branchless closed form, 3 shuffles and 1 FMA per value instead of 4
+  shuffles and a four way divergent switch. `convrot_h256` no longer needs the lane index.
+* New `ConvRotLane` / `convrot_lane` / `convrot_group_reduce` / `convrot_store_block`: 16 lane
+  groups of 16 lanes, `16 / ceil(k/256)` rows per threadgroup, one barrier per reduce (separate
+  threadgroup slots), stores guarded but every thread reaches every barrier.
+* `kernel_quantize_i8_convrot`, `kernel_rms_mul_add_quantize_i8_convrot`,
+  `kernel_layernorm_mul_quantize_i8_convrot`, `kernel_swiglu_quantize_i8_convrot`,
+  `kernel_gelu_quantize_i8_convrot` rebuilt on that layout. Same names, same buffers, same
+  `(rows, 1, 1)` grid, same `KArgsConvRotQuant`, so no host change. `k > 4096` keeps the two chunk
+  walk (`4096 + tail`) that the one row kernel used.
+* `convrot_swizzle` + use in `kernel_mul_mm_i8_convrot<TM,TN,NSG>` and `kernel_mul_mm_f16_64x128`.
+* `kernel_mul_mm_i8_convrot_128x128` still shares the same templated body.
+
+`shaders/vae_ops.metal`
+
+* `kernel_vae_mid_attn`: one score store, two reads and one P store per key block instead of one
+  store, two read-modify-writes and one store; `tmp` aliases `sp`; `sacc` not zeroed. Grid, thread
+  count and `KArgsVaeAttn` unchanged.
+
+`src/gpu.mm`, `src/gpu.h`, `src/pipeline.mm`
+
+* opt-in `VOSR_PROFILE` per-dispatch GPU timer plus stage labels (see above).
+
+## Verification
+
+`scripts/bench_and_verify.py` parity taps, 512x512, reference input and reference noise file, both
+packed checkpoints, all within the published tolerances:
+
+| tap | W8A8 | FP16 |
+|---|---|---|
+| `lq_rgb` | 0.0 | 0.0 |
+| `vae_enc_latent` | 8.7656e-4 | 8.77e-4 |
+| `dino_z_ca` | 1.8977e-2 | 4.95e-4 |
+| `dit_u_out` | 3.1852e-3 | 3.469e-4 |
+| `sr_latent` | 6.0109e-3 | 6.35e-4 |
+| `vae_dec_rgb` | 9.4449e-3 | 8.980e-4 |
+
+Against the previous tree at the same input: `dit_u_out` 3.1146e-3 to 3.1852e-3 and `vae_dec_rgb`
+9.5486e-3 to 9.4449e-3 (`vae_dec_rgb` slightly better, `dit_u_out` slightly worse). The drift is
+the fp32 summation order of the row statistics, which the packed layout changes; every tap stays
+inside its published bound and `lq_rgb` and `vae_enc_latent` are bit identical, so the VAE path
+itself is unchanged.
+
+Both modules compile clean with `xcrun -sdk macosx metal -std=metal4.1 -O3 -ffast-math` (and
+`-std=metal4.0`), no warnings. `./build.sh` produces the 43 kernel metallib.
+
+## Not done here
+
+* `kernel_vae_conv2d_small_oc` IC = 3 rewrite (finding 1). Biggest single remaining win in the VAE
+  path, ~2.0 ms of a 214 ms 512 tile.
+* Threadgroup double buffering for the 3x3 conv operands (finding 2), which is the only way past
+  ~48 TF/s on that kernel.
+* F16 Q/K/V staging for `kernel_vae_mid_attn`. The kernel is at 13.9 TF/s of F32 tensor throughput;
+  a half precision copy of the 3 x 384 x 4096 qkv tile would double the tensor rate and halve the
+  K/V re-read traffic, but it needs an extra kernel and buffer, so it is a host plus shader change.
+* `_mr2` / `_mr4` rows-per-thread variants added by an earlier pass are still in
+  `shaders/convrot_gemm.metal`, unreferenced by the host. The packed layout in this change covers
+  the same ground; they can be deleted once no lane is editing that file.
+
+---
+
+# Subagent 5 (Metal 4.1 kernel optimization)
 
 Kernel names, `KArgs*` layouts and every existing grid/threadgroup launch contract are unchanged,
 so `src/*` and `tools/*` require no edits for the four optimized kernels. One new kernel is added

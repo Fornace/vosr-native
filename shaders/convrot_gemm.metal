@@ -67,132 +67,151 @@ static inline void convrot_h4_local(thread float (&v)[16]) {
 }
 
 template <ushort S>
-static inline void convrot_h4_lanes(thread float (&v)[16], ushort lane) {
-    const ushort first = lane & ~(3 * S);
-    const ushort digit = (lane / S) & 3;
+static inline void convrot_h4_lanes(thread float (&v)[16]) {
+    // Same H4 as convrot_h4_local, but the four operands live in lanes (d, d + 1, d + 2, d + 3)
+    // of a 4*S stride group, with d = (lane / S) & 3.  Every output row of the H4 has the shape
+    //     h[d] = (a + b + c + d) - 2 * x[3 - d]
+    // because row d of H4 is all ones except a single -1 at column 3 - d.  That turns the four
+    // way `switch (digit)` (divergent inside a warp, so it used to execute all four arms under
+    // a mask) into one 4-lane total, one cross-lane fetch of x[3 - d] and one FMA, and it drops
+    // the four simd_shuffle calls per value to three.
+    const float two = 2.0f;
     FOR_UNROLL (ushort j = 0; j < 16; ++j) {
-        const float a = simd_shuffle(v[j], ushort(first));
-        const float b = simd_shuffle(v[j], ushort(first + S));
-        const float c = simd_shuffle(v[j], ushort(first + 2 * S));
-        const float d = simd_shuffle(v[j], ushort(first + 3 * S));
-        switch (digit) {
-            case 0: v[j] =  a + b + c - d; break;
-            case 1: v[j] =  a + b - c + d; break;
-            case 2: v[j] =  a - b + c + d; break;
-            case 3: v[j] = -a + b + c + d; break;
-        }
+        const float x = v[j];
+        const float pair = x + simd_shuffle_xor(x, S);
+        const float total = pair + simd_shuffle_xor(pair, ushort(2 * S));
+        const float flipped = simd_shuffle_xor(x, ushort(3 * S));   // x[3 - d]
+        v[j] = total - two * flipped;
     }
 }
 
-static inline void convrot_h256(thread float (&v)[16], ushort lane) {
+static inline void convrot_h256(thread float (&v)[16]) {
     convrot_h4_local<1>(v);
     convrot_h4_local<4>(v);
-    convrot_h4_lanes<1>(v, lane);
-    convrot_h4_lanes<4>(v, lane);
+    convrot_h4_lanes<1>(v);
+    convrot_h4_lanes<4>(v);
 }
 
-// Rotates NC 4096-value chunks held in registers, then writes the int8 row and its scale.
-static inline void convrot_rotate_quantize(thread float (&v)[1][16], uint k, uint row,
-                                           device int8_t * dst_q, device float * dst_scale,
-                                           ushort tid, ushort sg, ushort lane,
-                                           threadgroup float * maxima) {
-    float amax = 0.0f;
-    convrot_h256(v[0], lane);
-    FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[0][j]));
-    amax = simd_max(amax);
-    if (lane == 0) maxima[sg] = amax;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    amax = simd_max(lane < 8 ? maxima[lane] : 0.0f);
-    const float scale = amax / 127.0f;
-    const float inv_scale = scale == 0.0f ? 0.0f : 1.0f / scale;
-    if (tid == 0) dst_scale[row] = scale;
-    const uint col = tid * 16;
-    device int8_t * qr = dst_q + ulong(row) * k;
-    if (col < k) {
-        FOR_UNROLL (ushort i = 0; i < 4; ++i) {
-            char4 q;
-            FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                q[j] = char(clamp(rint(v[0][4 * i + j] * inv_scale), -127.0f, 127.0f));
-            }
-            ((device char4 *) (qr + col))[i] = q;
-        }
-    }
+// ---------------------------------------------------------------------------------------------
+// Packed rotate+quantize.
+//
+// A threadgroup is 8 simdgroups (256 threads) = 16 lane-groups of 16 lanes. Each lane-group owns
+// one 256-value block of one row: a k <= 4096 row spans nb = ceil(k/256) <= 16 blocks, so
+// ROWS = 16/nb rows share the threadgroup and every thread carries data. The one-row kernel this
+// replaces left 160 of 256 threads idle at k = 1536 (96 active) and 192 at k = 1024, which is why
+// those shapes moved 7.9 MB at ~110 GB/s. The H256 lane butterflies stay inside a 16 lane group,
+// which is exactly the stride-1 (4 lanes) and stride-4 (16 lanes) pairs the transform needs, and
+// the int8 codes and per-row scales are bit identical to the one-row version.
+//
+// The grid is still (rows, 1, 1): threadgroup tg owns rows [tg*ROWS, tg*ROWS+ROWS) and the
+// surplus threadgroups return immediately, so no host change is involved.
+// ---------------------------------------------------------------------------------------------
+
+struct ConvRotLane {
+    ulong row;        // row this lane-group works on
+    uint col;         // first of this thread's 16 values
+    uint nb;          // 256-value blocks per row
+    uint rows_per_tg; // rows packed into this threadgroup
+    uint grp;         // lane-group index 0..15 (slot written by this group)
+    uint grp_in_row;  // lane-group index inside its row 0..nb-1
+    uint base;        // first slot of this thread's row (clamped for surplus groups)
+    uint n_grp;       // slots to combine for one row
+    bool live;        // this lane-group carries a real row
+};
+
+static inline ConvRotLane convrot_lane(constant KArgsConvRotQuant & p, uint tg, ushort tid) {
+    ConvRotLane l;
+    const uint k = uint(p.k);
+    l.nb = (k + 255u) / 256u;
+    l.rows_per_tg = l.nb >= 16u ? 1u : 16u / l.nb;
+    const uint groups_per_row = l.nb >= 16u ? 16u : l.nb;
+    l.grp = uint(tid) >> 4;
+    const uint lane16 = uint(tid) & 15u;
+    const uint rr = l.grp / groups_per_row;
+    l.grp_in_row = l.grp - rr * groups_per_row;
+    l.row = ulong(tg) * l.rows_per_tg + rr;
+    l.col = l.grp_in_row * 256u + lane16 * 16u;
+    l.live = rr < l.rows_per_tg;
+    l.n_grp = min(l.nb, 16u);
+    // surplus lane-groups (k not a divisor of 4096) and k > 4096 rows must not read past slot[15]
+    l.base = l.live ? (l.grp - l.grp_in_row) : 0u;
+    return l;
 }
 
-static inline void convrot_rotate_quantize(thread float (&v)[2][16], uint k, uint row,
-                                           device int8_t * dst_q, device float * dst_scale,
-                                           ushort tid, ushort sg, ushort lane,
-                                           threadgroup float * maxima) {
-    float amax = 0.0f;
-    FOR_UNROLL (ushort c = 0; c < 2; ++c) {
-        convrot_h256(v[c], lane);
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[c][j]));
+// 16-lane reduction inside the lane-group, then across the row's nb lane-groups. `slot` is a
+// 16-float threadgroup scratch (one float per lane-group) and must be distinct per reduction so a
+// single barrier per reduction is enough.
+static inline float convrot_group_reduce(float a, const ConvRotLane & l, ushort tid,
+                                        threadgroup float * slot, bool is_max) {
+    FOR_UNROLL (ushort m = 1; m < 16; m <<= 1) {
+        const float o = simd_shuffle_xor(a, m);
+        a = is_max ? max(a, o) : a + o;
     }
-    amax = simd_max(amax);
-    if (lane == 0) maxima[sg] = amax;
+    if ((tid & 15u) == 0u) slot[l.grp] = a;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    amax = simd_max(lane < 8 ? maxima[lane] : 0.0f);
-    const float scale = amax / 127.0f;
-    const float inv_scale = scale == 0.0f ? 0.0f : 1.0f / scale;
-    if (tid == 0) dst_scale[row] = scale;
-    device int8_t * qr = dst_q + ulong(row) * k;
-    FOR_UNROLL (ushort c = 0; c < 2; ++c) {
-        const uint col = c * 4096 + tid * 16;
-        if (col < k) {
-            FOR_UNROLL (ushort i = 0; i < 4; ++i) {
-                char4 q;
-                FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                    q[j] = char(clamp(rint(v[c][4 * i + j] * inv_scale), -127.0f, 127.0f));
-                }
-                ((device char4 *) (qr + col))[i] = q;
-            }
+    float r = slot[l.base];
+    for (uint i = 1; i < l.n_grp; ++i) {
+        const float o = slot[l.base + i];
+        r = is_max ? max(r, o) : r + o;
+    }
+    return r;
+}
+
+// One row of the 16 x 4 8-bit codes, written where this thread's 16 values live.
+static inline void convrot_store_block(thread float const (&v)[16], uint k, uint col, float inv_scale,
+                                       device int8_t * qr) {
+    if (col >= k) return;
+    FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+        char4 q;
+        FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+            q[j] = char(clamp(rint(v[4 * i + j] * inv_scale), -127.0f, 127.0f));
         }
+        ((device char4 *) (qr + col))[i] = q;
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Quantize kernels: 256 threads per row, 16 contiguous values per thread (k <= 8192 in registers).
+// Quantize kernels. NC = 1 for k <= 4096, NC = 2 for k in (4096, 8192] (the second chunk is the
+// 16 blocks at 4096 plus the row tail, exactly the layout the one-row kernel used).
 // ---------------------------------------------------------------------------------------------
 
-// Pure H256 + int8: k <= 4096 (NC=1) and k == 4608 (NC=2, 4608 = 18*256).
 kernel void kernel_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    if (row >= uint(p.rows)) return;
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint k = uint(p.k);
-    device const float * xr = src + ulong(row) * k;
-    threadgroup float maxima[8];
-    const uint col1 = 4096 + tid * 16;
-    if (k <= 4096) {
-        float v[1][16];
-        const uint col = tid * 16;
-        if (col < k) {
-            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = xr[col + j] * 0.0625f;
-        } else {
-            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
-        }
-        convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
-        return;
-    }
+    const uint rows = uint(p.rows);
+    const ConvRotLane l = convrot_lane(p, tg, tid);
+    threadgroup float slot[16];
+    if (ulong(tg) * l.rows_per_tg >= rows) return;
+    const bool live = l.live && l.row < rows;
+    const uint nc = k > 4096u ? 2u : 1u;
+    device const float * xr = src + l.row * k;
     float v[2][16];
-    const uint col0 = tid * 16;
-    if (col0 < k) {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = xr[col0 + j] * 0.0625f;
-    } else {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
+    FOR_UNROLL (ushort c = 0; c < 2; ++c) {
+        const uint col = l.col + c * 4096u;
+        if (live && c < nc && col < k) {
+            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = xr[col + j] * 0.0625f;
+        } else {
+            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = 0.0f;
+        }
+        if (c == 0 || nc > 1) convrot_h256(v[c]);
     }
-    if (col1 < k) {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[1][j] = xr[col1 + j] * 0.0625f;
-    } else {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[1][j] = 0.0f;
+    float amax = 0.0f;
+    FOR_UNROLL (ushort c = 0; c < 2; ++c) {
+        FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[c][j]));
     }
-    convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
+    amax = convrot_group_reduce(amax, l, tid, slot, true);
+    const float scale = amax / 127.0f;
+    const float inv_scale = scale == 0.0f ? 0.0f : 1.0f / scale;
+    if (live && l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = scale;
+    device int8_t * qr = dst_q + l.row * k;
+    if (!live) return;
+    convrot_store_block(v[0], k, l.col, inv_scale, qr);
+    if (nc > 1) convrot_store_block(v[1], k, l.col + 4096u, inv_scale, qr);
 }
 
 // RMSNorm + mul + add + H256 + int8: y = ((x * rsqrt(mean(x^2) + eps)) * f0 + f1) * 1/16.
@@ -203,51 +222,62 @@ kernel void kernel_rms_mul_add_quantize_i8_convrot(
         device const float * f1 [[buffer(3)]],
         device int8_t * dst_q [[buffer(4)]],
         device float * dst_scale [[buffer(5)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    if (row >= uint(p.rows)) return;
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint k = uint(p.k);
-    const uint col = tid * 16;
-    const bool active = col < k;
-    const uint b = p.row_stride ? (row / p.row_stride) : 0u;
-    device const float4 * xr = ((device const float4 *) (src + ulong(row) * k)) + (col >> 2);
-    device const float4 * f0v = ((device const float4 *) (f0 + ulong(b) * k)) + (col >> 2);
-    device const float4 * f1v = ((device const float4 *) (f1 + ulong(b) * k)) + (col >> 2);
-    float v[1][16];
+    const uint rows = uint(p.rows);
+    const ConvRotLane l = convrot_lane(p, tg, tid);
+    threadgroup float slot[32];
+    if (ulong(tg) * l.rows_per_tg >= rows) return;
+    const bool live = l.live && l.row < rows;
+    const int b = p.row_stride ? int(l.row / p.row_stride) : 0;
+    float v[16];
     float ss = 0.0f;
-    if (active) {
-        FOR_UNROLL (ushort i = 0; i < 4; ++i) {
-            const float4 x = xr[i];
-            FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[0][4 * i + j] = x[j];
-                ss += x[j] * x[j];
+    {
+        const bool on = live && l.col < k;
+        const uint c4 = l.col >> 2;
+        if (on) {
+            device const float4 * xr =
+                ((device const float4 *) (src + l.row * k)) + c4;
+            FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+                const float4 x = xr[i];
+                FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+                    v[4 * i + j] = x[j];
+                    ss += x[j] * x[j];
+                }
             }
-        }
-    } else {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
-    }
-    threadgroup float sums[8];
-    threadgroup float maxima[8];
-    ss = simd_sum(ss);
-    if (lane == 0) sums[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    ss = simd_sum(lane < 8 ? sums[lane] : 0.0f);
-    const float scale = 1.0f / sqrt(ss / float(k) + p.eps);
-    if (active) {
-        FOR_UNROLL (ushort i = 0; i < 4; ++i) {
-            const float4 a = f0v[i];
-            const float4 c = f1v[i];
-            FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[0][4 * i + j] = ((v[0][4 * i + j] * scale) * a[j] + c[j]) * 0.0625f;
-            }
+        } else {
+            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[j] = 0.0f;
         }
     }
-    convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
+    float total = convrot_group_reduce(ss, l, tid, slot, false);
+    const float scale = 1.0f / sqrt(total / float(k) + p.eps);
+    {
+        const bool on = live && l.col < k;
+        const uint c4 = l.col >> 2;
+        if (on) {
+            device const float4 * f0v = ((device const float4 *) (f0 + ulong(b) * k)) + c4;
+            device const float4 * f1v = ((device const float4 *) (f1 + ulong(b) * k)) + c4;
+            FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+                const float4 a = f0v[i];
+                const float4 c = f1v[i];
+                FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+                    v[4 * i + j] = ((v[4 * i + j] * scale) * a[j] + c[j]) * 0.0625f;
+                }
+            }
+        }
+    }
+    convrot_h256(v);
+    float amax = 0.0f;
+    FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[j]));
+    amax = convrot_group_reduce(amax, l, tid, slot + 16, true);
+    if (!live) return;
+    const float qscale = amax / 127.0f;
+    const float inv_scale = qscale == 0.0f ? 0.0f : 1.0f / qscale;
+    if (l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = qscale;
+    convrot_store_block(v, k, l.col, inv_scale, dst_q + l.row * k);
 }
 
-// FP16-mode variant of the same fused norm: y = x * rsqrt(mean(x^2) + eps) * f0 + f1 (no rotate).
 kernel void kernel_rms_mul_add_f32(
         constant KArgsConvRotQuant & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
@@ -283,66 +313,67 @@ kernel void kernel_rms_mul_add_f32(
 }
 
 // LayerNorm (no bias, folded into the linear bias) + mul + H256 + int8, k = 1024.
+// LayerNorm (no bias, folded into the linear bias) + mul + H256 + int8, k = 1024.
 kernel void kernel_layernorm_mul_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
         device const float * f0 [[buffer(2)]],
         device int8_t * dst_q [[buffer(3)]],
         device float * dst_scale [[buffer(4)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    if (row >= uint(p.rows)) return;
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint k = uint(p.k);
-    const uint col = tid * 16;
-    const bool active = col < k;
-    device const float4 * xr = ((device const float4 *) (src + ulong(row) * k)) + (col >> 2);
-    device const float4 * f0v = ((device const float4 *) (f0)) + (col >> 2);
-    float v[1][16];
+    const uint rows = uint(p.rows);
+    const ConvRotLane l = convrot_lane(p, tg, tid);
+    threadgroup float slot[48];
+    if (ulong(tg) * l.rows_per_tg >= rows) return;
+    const bool live = l.live && l.row < rows;
+    const bool on = live && l.col < k;
+    const uint c4 = l.col >> 2;
+    float v[16];
     float s1 = 0.0f;
-    if (active) {
+    if (on) {
+        device const float4 * xr = ((device const float4 *) (src + l.row * k)) + c4;
         FOR_UNROLL (ushort i = 0; i < 4; ++i) {
             const float4 x = xr[i];
             FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[0][4 * i + j] = x[j];
+                v[4 * i + j] = x[j];
                 s1 += x[j];
             }
         }
     } else {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
+        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[j] = 0.0f;
     }
-    threadgroup float sums[8];
-    threadgroup float sums2[8];
-    threadgroup float maxima[8];
-    s1 = simd_sum(s1);
-    if (lane == 0) sums[sg] = s1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = simd_sum(lane < 8 ? sums[lane] : 0.0f) / float(k);
+    const float mean = convrot_group_reduce(s1, l, tid, slot, false) / float(k);
     float s2 = 0.0f;
-    if (active) {
+    if (on) {
         FOR_UNROLL (ushort j = 0; j < 16; ++j) {
-            const float dc = v[0][j] - mean;
+            const float dc = v[j] - mean;
             s2 += dc * dc;
         }
     }
-    s2 = simd_sum(s2);
-    if (lane == 0) sums2[sg] = s2;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float var = simd_sum(lane < 8 ? sums2[lane] : 0.0f) / float(k);
+    const float var = convrot_group_reduce(s2, l, tid, slot + 16, false) / float(k);
     const float rstd = rsqrt(var + p.eps);
-    if (active) {
+    if (on) {
+        device const float4 * f0v = ((device const float4 *) (f0)) + c4;
         FOR_UNROLL (ushort i = 0; i < 4; ++i) {
             const float4 a = f0v[i];
             FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[0][4 * i + j] = ((v[0][4 * i + j] - mean) * rstd * a[j]) * 0.0625f;
+                v[4 * i + j] = ((v[4 * i + j] - mean) * rstd * a[j]) * 0.0625f;
             }
         }
     }
-    convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
+    convrot_h256(v);
+    float amax = 0.0f;
+    FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[j]));
+    amax = convrot_group_reduce(amax, l, tid, slot + 32, true);
+    if (!live) return;
+    const float qscale = amax / 127.0f;
+    const float inv_scale = qscale == 0.0f ? 0.0f : 1.0f / qscale;
+    if (l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = qscale;
+    convrot_store_block(v, k, l.col, inv_scale, dst_q + l.row * k);
 }
 
-// FP16-mode LayerNorm: y = (x - mean) * rstd * f0.
 kernel void kernel_layernorm_mul_f32(
         constant KArgsConvRotQuant & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
@@ -388,56 +419,47 @@ kernel void kernel_layernorm_mul_f32(
 }
 
 // SwiGLU + H256 + int8: silu(x1) * x2 with x1 = row[0, k), x2 = row[k, 2k).
+// SwiGLU + H256 + int8: silu(x1) * x2 with x1 = row[0, k), x2 = row[k, 2k).
 kernel void kernel_swiglu_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
         device const float * src_x12 [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    if (row >= uint(p.rows)) return;
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint k = uint(p.k);
-    const uint col = tid * 16;
-    threadgroup float maxima[8];
-    float v[1][16];
-    if (col < k) {
-        device const float4 * x1 = ((device const float4 *) (src_x12 + ulong(row) * p.row_stride)) + (col >> 2);
+    const uint rows = uint(p.rows);
+    const ConvRotLane l = convrot_lane(p, tg, tid);
+    threadgroup float slot[16];
+    if (ulong(tg) * l.rows_per_tg >= rows) return;
+    const bool live = l.live && l.row < rows;
+    const bool on = live && l.col < k;
+    float v[16];
+    if (on) {
+        device const float4 * x1 =
+            ((device const float4 *) (src_x12 + l.row * p.row_stride)) + (l.col >> 2);
         device const float4 * x2 = x1 + (k >> 2);
         FOR_UNROLL (ushort i = 0; i < 4; ++i) {
             const float4 a = x1[i];
             const float4 c = x2[i];
             FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[0][4 * i + j] = (a[j] / (1.0f + exp(-a[j]))) * c[j] * 0.0625f;
+                v[4 * i + j] = (a[j] / (1.0f + exp(-a[j]))) * c[j] * 0.0625f;
             }
         }
     } else {
-        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
+        FOR_UNROLL (ushort j = 0; j < 16; ++j) v[j] = 0.0f;
     }
-    convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
+    convrot_h256(v);
+    float amax = 0.0f;
+    FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[j]));
+    amax = convrot_group_reduce(amax, l, tid, slot, true);
+    if (!live) return;
+    const float qscale = amax / 127.0f;
+    const float inv_scale = qscale == 0.0f ? 0.0f : 1.0f / qscale;
+    if (l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = qscale;
+    convrot_store_block(v, k, l.col, inv_scale, dst_q + l.row * k);
 }
 
-// FP16-mode SwiGLU: dst = silu(x1) * x2 for [rows, 2k] -> [rows, k].
-kernel void kernel_swiglu_f32(
-        constant KArgsConvRotQuant & p [[buffer(0)]],
-        device const float * src_x12 [[buffer(1)]],
-        device float * dst [[buffer(2)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]]) {
-    if (row >= uint(p.rows)) return;
-    const uint k = uint(p.k);
-    device const float * x1 = src_x12 + ulong(row) * p.row_stride;
-    device const float * x2 = x1 + k;
-    device float * dr = dst + ulong(row) * k;
-    for (uint col = tid; col < k; col += 256) {
-        const float a = x1[col];
-        dr[col] = (a / (1.0f + exp(-a))) * x2[col];
-    }
-}
-
-// GELU + H256 + int8.  p.row_stride == 0 -> exact (erf) GELU, 1 -> tanh approximation.
-// Metal has no erf(); Abramowitz & Stegun 7.1.26 has max error 1.5e-7.
 static inline float convrot_erf_approx(float x) {
     const float sx = sign(x);
     const float ax = fabs(x);
@@ -460,40 +482,41 @@ kernel void kernel_gelu_quantize_i8_convrot(
         device const float * src [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
-        uint row [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    if (row >= uint(p.rows)) return;
+        uint tg [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint k = uint(p.k);
+    const uint rows = uint(p.rows);
     const bool tanh_approx = p.row_stride != 0;
-    device const float * xr = src + ulong(row) * k;
-    threadgroup float maxima[8];
-    if (k <= 4096) {
-        float v[1][16];
-        const uint col = tid * 16;
-        if (col < k) {
-            FOR_UNROLL (ushort j = 0; j < 16; ++j) {
-                v[0][j] = convrot_gelu(xr[col + j], tanh_approx) * 0.0625f;
-            }
-        } else {
-            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[0][j] = 0.0f;
-        }
-        convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
-        return;
-    }
+    const ConvRotLane l = convrot_lane(p, tg, tid);
+    threadgroup float slot[16];
+    if (ulong(tg) * l.rows_per_tg >= rows) return;
+    const bool live = l.live && l.row < rows;
+    const uint nc = k > 4096u ? 2u : 1u;
+    device const float * xr = src + l.row * k;
     float v[2][16];
     FOR_UNROLL (ushort c = 0; c < 2; ++c) {
-        const uint col = c * 4096 + tid * 16;
-        if (col < k) {
+        const uint col = l.col + c * 4096u;
+        if (live && c < nc && col < k) {
             FOR_UNROLL (ushort j = 0; j < 16; ++j) {
                 v[c][j] = convrot_gelu(xr[col + j], tanh_approx) * 0.0625f;
             }
         } else {
             FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = 0.0f;
         }
+        if (c == 0 || nc > 1) convrot_h256(v[c]);
     }
-    convrot_rotate_quantize(v, k, row, dst_q, dst_scale, tid, sg, lane, maxima);
+    float amax = 0.0f;
+    FOR_UNROLL (ushort c = 0; c < 2; ++c) {
+        FOR_UNROLL (ushort j = 0; j < 16; ++j) amax = max(amax, abs(v[c][j]));
+    }
+    amax = convrot_group_reduce(amax, l, tid, slot, true);
+    const float qscale = amax / 127.0f;
+    const float inv_scale = qscale == 0.0f ? 0.0f : 1.0f / qscale;
+    if (!live) return;
+    if (l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = qscale;
+    device int8_t * qr = dst_q + l.row * k;
+    convrot_store_block(v[0], k, l.col, inv_scale, qr);
+    if (nc > 1) convrot_store_block(v[1], k, l.col + 4096u, inv_scale, qr);
 }
 
 // FP16-mode GELU: dst = gelu(src).
@@ -524,6 +547,54 @@ using namespace mpp::tensor_ops;
 template <typename T>
 using convrot_no_as = __tensor_ops_detail::__remove_addrspace_t<T>;
 
+// ---------------------------------------------------------------------------------------------
+// L2/SLC tile swizzle.
+//
+// The dispatch order is x fastest, so an unswizzled (ceil(n/TN), ceil(rows/TM)) grid puts one
+// whole row of N tiles on the GPU at a time: the 40 core wave shares a single activation panel
+// and streams every weight block, so the weight matrix is re-read ceil(rows/TM) times. With
+// B = 8 DiT tiles (rows = 8192, n = 4608) that is 128 reads of 7 MB per GEMM and the kernel
+// measures DRAM bound (25 TOPS against 90 TOPS at rows = 1024), which is the "batching is slower
+// per tile" effect.
+//
+// This maps the linear tile id onto GROUP_M x GROUP_N super tiles (40 tiles = one wave) so a wave
+// covers 8 activation panels x 5 weight panels instead of 1 x 40: for rows = 8192, n = 4608 the
+// weight traffic drops from 128 to 16 re-reads and the activation traffic rises from 1 to ~7.
+// The mapping is exact (every (m, n) tile is produced once) for any nN; the nN % GROUP_N tail is
+// walked column major, and a rows count that leaves a partial GROUP_M group keeps the plain
+// row-major order.
+struct ConvRotTile { int n0, m0; };
+
+static inline ConvRotTile convrot_swizzle(uint2 tile, int nN, int nM, int TM, int TN) {
+    constexpr uint G_M = 8;
+    constexpr uint G_N = 5;
+    ConvRotTile t;
+    if (nM % int(G_M) != 0) {              // no full super-tile groups along M
+        t.m0 = int(tile.y) * TM;
+        t.n0 = int(tile.x) * TN;
+        return t;
+    }
+    const uint gid = uint(tile.y) * uint(nN) + uint(tile.x);
+    const uint nfull = (uint(nN) / G_N) * G_N;
+    const uint regionA = nfull * uint(nM);
+    uint m, n;
+    if (gid < regionA) {
+        constexpr uint per = G_M * G_N;
+        const uint super = gid / per;
+        const uint r = gid - super * per;
+        const uint sc = uint(nN) / G_N;
+        m = (super / sc) * G_M + (r / G_N);
+        n = (super % sc) * G_N + (r % G_N);
+    } else {                                // nN % GROUP_N tail, column major over M
+        const uint id = gid - regionA;
+        n = nfull + id / uint(nM);
+        m = id % uint(nM);
+    }
+    t.m0 = int(m) * TM;
+    t.n0 = int(n) * TN;
+    return t;
+}
+
 template <short TM, short TN, short NSG>
 kernel void kernel_mul_mm_i8_convrot(
         constant KArgsGemmI8ConvRot & p [[buffer(0)]],
@@ -545,8 +616,10 @@ kernel void kernel_mul_mm_i8_convrot(
                                               false, true, false,
                                               matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
-    auto at = a.slice(0, int(tile.y * TM));
-    auto wt = w.slice(0, int(tile.x * TN));
+    const ConvRotTile sw = convrot_swizzle(tile, (p.n + TN - 1) / TN, (p.rows + TM - 1) / TM,
+                                           TM, TN);
+    auto at = a.slice(0, sw.m0);
+    auto wt = w.slice(0, sw.n0);
     auto acc = op.template get_destination_cooperative_tensor<
         convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, int32_t>();
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -554,8 +627,8 @@ kernel void kernel_mul_mm_i8_convrot(
     }
     op.run(at, wt, acc);
 
-    const int n0 = int(tile.x * TN);
-    const int m0 = int(tile.y * TM);
+    const int n0 = sw.n0;
+    const int m0 = sw.m0;
     const int tn = min(int(TN), p.n - n0);
     const int tm = min(int(TM), p.rows - m0);
     auto out = op.template get_destination_cooperative_tensor<
@@ -621,8 +694,10 @@ kernel void kernel_mul_mm_f16_64x128(
                                               false, true, false,
                                               matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
-    auto at = a.slice(0, int(tile.y * TM));
-    auto wt = w.slice(0, int(tile.x * TN));
+    const ConvRotTile sw = convrot_swizzle(tile, (p.n + TN - 1) / TN, (p.rows + TM - 1) / TM,
+                                           TM, TN);
+    auto at = a.slice(0, sw.m0);
+    auto wt = w.slice(0, sw.n0);
     auto acc = op.template get_destination_cooperative_tensor<
         convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, float>();
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -630,8 +705,8 @@ kernel void kernel_mul_mm_f16_64x128(
     }
     op.run(at, wt, acc);
 
-    const int n0 = int(tile.x * TN);
-    const int m0 = int(tile.y * TM);
+    const int n0 = sw.n0;
+    const int m0 = sw.m0;
     const int tn = min(TN, p.n - n0);
     const int tm = min(TM, p.rows - m0);
     auto out = op.template get_destination_cooperative_tensor<
@@ -661,4 +736,30 @@ kernel void kernel_mul_mm_f16_64x128(
     auto dt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
         dst + ulong(m0) * p.n + n0, dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, p.n}));
     out.store(dt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// FP16-mode SwiGLU: dst = silu(x1) * x2 over a [rows, 2k] f32 row with stride p.row_stride.
+//
+// This kernel is part of the `vosr2_fp16` path (`kernel_rms_mul_add_f32` +
+// `kernel_mul_mm_f16_64x128` + this + `kernel_mul_mm_f16_64x128`), which src/dit.cpp selects
+// from the F16 weight dtype and which `src/kernel_abi.md` documents as the parity cross check.
+// It is one row per threadgroup like the other `_f32` row kernels (`kernel_rms_mul_add_f32`,
+// `kernel_layernorm_mul_f32`, `kernel_gelu_f32`), so its grid stays `rows`.
+// ---------------------------------------------------------------------------------------------
+kernel void kernel_swiglu_f32(
+        constant KArgsConvRotQuant & p [[buffer(0)]],
+        device const float * src_x12 [[buffer(1)]],
+        device float * dst [[buffer(2)]],
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    if (row >= uint(p.rows)) return;
+    const uint k = uint(p.k);
+    device const float * x1 = src_x12 + ulong(row) * p.row_stride;
+    device const float * x2 = x1 + k;
+    device float * dr = dst + ulong(row) * k;
+    for (uint col = tid; col < k; col += 256) {
+        const float a = x1[col];
+        dr[col] = (a / (1.0f + exp(-a))) * x2[col];
+    }
 }

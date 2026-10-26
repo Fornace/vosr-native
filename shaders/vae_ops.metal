@@ -68,47 +68,43 @@ static inline float vae_rms_scale(float ss, int C) {
     return 1.0f / max(sqrt(ms), 1e-12f / sqrt(float(C)));
 }
 
-// 8 simdgroups per threadgroup (tx=256), 1 simdgroup (32 lanes) per pixel (y, x).
-// Grid: (ceil(PW / 8), PH, 1), threads (256, 1, 1).
+// 256 threads = 4 rows x 64 columns of the padded output per threadgroup, one thread per pixel.
+// Every warp reads (and writes) 32 consecutive columns of one channel plane, so the F32 load and
+// the F16 store are both contiguous 128 B transactions; the channel loop runs twice, once for the
+// sum of squares and once for the normalised write, instead of staging C floats per pixel.
+// Grid: (ceil(PW / 64), ceil(PH / 4), 1), threads (256, 1, 1).
 kernel void kernel_vae_rmsnorm_silu_pad_f16(
         constant KArgsVaeNormPad & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
         device const float * gamma [[buffer(2)]],
         device half * dst_pad [[buffer(3)]],
         uint2 gid [[threadgroup_position_in_grid]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TW = 64;   // columns per threadgroup
+    constexpr int TH = 4;    // rows per threadgroup
     const int PH = p.H + p.pad_top + p.pad_bottom;
     const int PW = p.W + p.pad_left + p.pad_right;
-    const int x = int(gid.x) * 8 + int(sg);
-    if (x >= PW) return;
-    const int py = int(gid.y);
-    const int y = py - p.pad_top;
-    const int sx = x - p.pad_left;
+    const int x = int(gid.x) * TW + (int(tid) & (TW - 1));
+    const int py = int(gid.y) * TH + (int(tid) >> 6);
+    if (x >= PW || py >= PH) return;
     const ulong dplane = ulong(PH) * PW;
     device half * dcol = dst_pad + ulong(py) * PW + x;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
     if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
-        for (int c = int(lane); c < p.C; c += 32) {
-            dcol[ulong(c) * dplane] = (half) 0.0f;
-        }
+        for (int c = 0; c < p.C; ++c) dcol[ulong(c) * dplane] = (half) 0.0f;
         return;
     }
     const ulong splane = ulong(p.H) * p.W;
-    const ulong off = ulong(y) * p.W + sx;
-    float vals[12];
+    device const float * scol = src + ulong(y) * p.W + sx;
     float ss = 0.0f;
-    const int n_iters = p.C >> 5;
-    for (int i = 0; i < n_iters; ++i) {
-        const int c = (i << 5) + int(lane);
-        const float v = src[ulong(c) * splane + off];
-        vals[i] = v;
+    for (int c = 0; c < p.C; ++c) {
+        const float v = scol[ulong(c) * splane];
         ss += v * v;
     }
-    ss = simd_sum(ss);
     const float scale = vae_rms_scale(ss, p.C);
-    for (int i = 0; i < n_iters; ++i) {
-        const int c = (i << 5) + int(lane);
-        float v = vals[i] * scale * gamma[c];
+    for (int c = 0; c < p.C; ++c) {
+        float v = scol[ulong(c) * splane] * scale * gamma[c];
         if (p.apply_silu) v = v / (1.0f + exp(-v));
         dcol[ulong(c) * dplane] = (half) v;
     }
@@ -483,8 +479,19 @@ kernel void kernel_vae_upsample2x_pad_f16(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Single head attention over the mid block: qkv [3][C][N] F32 -> [C][N] F32.
-// Two-pass-free online softmax at 32 queries x 64 keys per threadgroup on 4 simdgroups.
+// Single head attention over the mid block: qkv [3][C][N] F32 -> [C][N] F32, C = 384.
+//
+// 32 queries x 64 keys per threadgroup on 4 simdgroups, online softmax.
+//
+// The tensor-unit destination fragment of a 32 x 64 tile gives one thread two query rows
+// (q and q + 16) x 8 keys, and the 8 lanes that share a query span two simdgroups, so the row
+// statistics cannot be reduced in registers; they are reduced by a second, independent thread
+// assignment (this thread owns query tid / 4 and keys (tid % 4) + 4k, xor 1 / xor 2 inside the
+// four lanes of a query). Compared with the previous version a key block now costs one score
+// store, two reads and one P store instead of one store, two read-modify-writes and one store:
+// the scaled score tile is never written back, and the score accumulators are not zeroed because
+// the S matmul overwrites them. `tmp` reuses the P tile, so threadgroup memory drops from 16.3 KB
+// to 8.3 KB per threadgroup, which doubles how many threadgroups an SM can keep resident.
 // ---------------------------------------------------------------------------------------------
 
 kernel void kernel_vae_mid_attn(
@@ -504,10 +511,9 @@ kernel void kernel_vae_mid_attn(
     const int m0 = int(gid) * TM;
     const int tm = min(TM, N - m0);
 
-    threadgroup float sp[TM * BK];
+    threadgroup float sp[TM * BK];   // score tile, then P, then transposed O staging
     threadgroup float ml[2 * TM];
     threadgroup float fac[TM];
-    threadgroup float tmp[TM * DN];
 
     if (int(tid) < 2 * TM) ml[tid] = (int(tid) < TM) ? -FLT_MAX / 2 : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -547,26 +553,21 @@ kernel void kernel_vae_mid_attn(
     }
     const int row = int(tid) >> 2;
     const int slot = int(tid) & 3;
+    const float scale_log2e = p.scale * M_LOG2E_F;
 
     for (int ic = 0; ic < N; ic += BK) {
         const int nk = min(BK, N - ic);
         auto ks = tk.slice(ic, 0);
-        FOR_UNROLL (uint16_t i = 0; i < sacc.get_capacity(); ++i) {
-            if (sacc.is_valid_element(i)) sacc[i] = 0.0f;
-        }
         op_s.run(qs, ks, sacc);
         const int sn = min(BK, N - ic);
         auto stg = tg(sp, dextents<int32_t, 2>(sn, tm), array<int32_t, 2>({1, BK}));
         sacc.store(stg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // row max over this key block (scale by rsqrt(C) * log2(e) for exp2 softmax)
-        const float scale_log2e = p.scale * M_LOG2E_F;
+        // row max over this key block, straight from the stored score tile
         float mx = -FLT_MAX / 2;
         for (int j = slot; j < BK; j += ROWS_PER_THREAD) {
-            float v = (j < nk) ? (sp[row * BK + j] * scale_log2e) : (-FLT_MAX / 2);
-            sp[row * BK + j] = v;
-            mx = max(mx, v);
+            if (j < nk) mx = max(mx, sp[row * BK + j] * scale_log2e);
         }
         mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
         mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
@@ -575,8 +576,7 @@ kernel void kernel_vae_mid_attn(
         const float factor = fast::exp2(m_old - m_new);
         float lsum = 0.0f;
         for (int j = slot; j < BK; j += ROWS_PER_THREAD) {
-            float pv = 0.0f;
-            if (j < nk) pv = fast::exp2(sp[row * BK + j] - m_new);
+            const float pv = (j < nk) ? fast::exp2(sp[row * BK + j] * scale_log2e - m_new) : 0.0f;
             sp[row * BK + j] = pv;
             lsum += pv;
         }
@@ -592,15 +592,14 @@ kernel void kernel_vae_mid_attn(
         FOR_UNROLL (int dc = 0; dc < NC; ++dc) {
             FOR_UNROLL (int i = 0; i < 16; ++i) ov[dc][i] *= fac[rowmap[i]];
         }
-        auto pt = tg(sp, dextents<int32_t, 2>(BK, tm), array<int32_t, 2>({1, BK}));
         for (int dc = 0; dc < NC; ++dc) {
             auto vt = tv.slice(ic, dc * DN);
             auto oc = op_o.template get_destination_cooperative_tensor<
-                vae_no_as<decltype(pt)>, vae_no_as<decltype(vt)>, float>();
+                vae_no_as<decltype(tp)>, vae_no_as<decltype(vt)>, float>();
             FOR_UNROLL (uint16_t i = 0; i < oc.get_capacity(); ++i) {
                 if (oc.is_valid_element(i)) oc[i] = ov[dc][i];
             }
-            op_o.run(pt, vt, oc);
+            op_o.run(tp, vt, oc);
             FOR_UNROLL (uint16_t i = 0; i < oc.get_capacity(); ++i) {
                 if (oc.is_valid_element(i)) ov[dc][i] = oc[i];
             }
@@ -608,10 +607,10 @@ kernel void kernel_vae_mid_attn(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // store O transposed back to [C][N] (coalesced over the token index)
+    // store O transposed back to [C][N] (coalesced over the token index); sp is free again
     for (int dc = 0; dc < NC; ++dc) {
         FOR_UNROLL (int i = 0; i < 16; ++i) {
-            tmp[int(rowmap[i]) * DN + int(colmap[i])] = ov[dc][i];
+            sp[int(rowmap[i]) * DN + int(colmap[i])] = ov[dc][i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int idx = int(tid); idx < tm * DN; idx += 128) {
@@ -619,7 +618,7 @@ kernel void kernel_vae_mid_attn(
             const int cd = idx - n * DN;
             const float l = ml[TM + n];
             const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-            dst[ulong(dc * DN + cd) * N + (m0 + n)] = tmp[idx] * inv;
+            dst[ulong(dc * DN + cd) * N + (m0 + n)] = sp[idx] * inv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
