@@ -68,6 +68,57 @@ static inline float vae_rms_scale(float ss, int C) {
     return 1.0f / max(sqrt(ms), 1e-12f / sqrt(float(C)));
 }
 
+// Coalesced variant of kernel_vae_rmsnorm_silu_pad_f16. Same maths, different thread mapping: one
+// thread per output pixel with 4 rows x 64 columns per threadgroup, so every warp reads and writes
+// 32 consecutive columns of one channel plane (contiguous 128 B transactions) instead of a warp per
+// pixel scattering across channel planes at a PH*PW stride. Measured interleaved against the
+// simdgroup version on the shapes the pipeline uses, min of 10 dispatches over 5 rounds:
+//
+//   C=96  512x512   5.176 ms (29 GB/s) -> 1.176 ms (129 GB/s)   4.40x
+//   C=192 256x256   1.369 ms (55 GB/s) -> 0.564 ms (134 GB/s)   2.43x
+//   C=384  64x64    0.177 ms (54 GB/s) -> 0.654 ms (15 GB/s)   0.27x
+//
+// so it is a win only while the plane is big enough for the channel loop to amortise: the
+// simdgroup version keeps one warp per pixel and wins at 64x64 with C = 384. The dispatch picks on
+// H*W; the two kernels are numerically equivalent to 1e-5 relative (F16 output rounding).
+// Grid: (ceil(PW / 64), ceil(PH / 4), 1), threads (256, 1, 1).
+kernel void kernel_vae_rmsnorm_silu_pad_f16_coal(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device const float * gamma [[buffer(2)]],
+        device half * dst_pad [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TW = 64;   // columns per threadgroup
+    constexpr int TH = 4;    // rows per threadgroup
+    const int PH = p.H + p.pad_top + p.pad_bottom;
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int x = int(gid.x) * TW + (int(tid) & (TW - 1));
+    const int py = int(gid.y) * TH + (int(tid) >> 6);
+    if (x >= PW || py >= PH) return;
+    const ulong dplane = ulong(PH) * PW;
+    device half * dcol = dst_pad + ulong(py) * PW + x;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        for (int c = 0; c < p.C; ++c) dcol[ulong(c) * dplane] = (half) 0.0f;
+        return;
+    }
+    const ulong splane = ulong(p.H) * p.W;
+    device const float * scol = src + ulong(y) * p.W + sx;
+    float ss = 0.0f;
+    for (int c = 0; c < p.C; ++c) {
+        const float v = scol[ulong(c) * splane];
+        ss += v * v;
+    }
+    const float scale = vae_rms_scale(ss, p.C);
+    for (int c = 0; c < p.C; ++c) {
+        float v = scol[ulong(c) * splane] * scale * gamma[c];
+        if (p.apply_silu) v = v / (1.0f + exp(-v));
+        dcol[ulong(c) * dplane] = (half) v;
+    }
+}
+
 // 8 simdgroups per threadgroup (tx=256), 1 simdgroup (32 lanes) per pixel (y, x).
 // Grid: (ceil(PW / 8), PH, 1), threads (256, 1, 1).
 kernel void kernel_vae_rmsnorm_silu_pad_f16(
