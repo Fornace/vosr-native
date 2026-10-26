@@ -1,0 +1,53 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vosr::gpu {
+
+struct Impl;
+
+struct Buf {
+    void* p = nullptr;
+    size_t bytes = 0;
+    bool ok() const { return p != nullptr; }
+    template <typename T> T* as() const { return reinterpret_cast<T*>(p); }
+};
+
+class Device {
+public:
+    Device();
+    ~Device();
+
+    bool init(const std::string& metallib_path);
+    std::string device_name() const;
+
+    Buf alloc(size_t bytes);
+    void free_buf(Buf& b);
+    Buf wrap(const void* page_aligned_ptr, size_t bytes);
+
+    void begin();
+    // Binds params at [[buffer(0)]] (if param_bytes > 0), and buffers[i] at [[buffer(i + 1)]] (or [[buffer(i)]] if param_bytes == 0).
+    // Emits a buffer memory barrier before dispatch when staying inside the same command encoder.
+    void dispatch(const std::string& kernel,
+                  uint32_t gx, uint32_t gy, uint32_t gz,
+                  uint32_t tx, uint32_t ty, uint32_t tz,
+                  const void* params, size_t param_bytes,
+                  const std::vector<const void*>& buffers,
+                  size_t threadgroup_mem_bytes = 0,
+                  bool barrier_before = true);
+    void barrier();
+    void commit();
+
+    double last_wall_ms() const { return last_wall_ms_; }
+    double last_gpu_ms() const { return last_gpu_ms_; }
+    size_t allocated_bytes() const;
+
+private:
+    Impl* impl_ = nullptr;
+    double last_wall_ms_ = 0.0;
+    double last_gpu_ms_ = 0.0;
+};
+
+} // namespace vosr::gpu

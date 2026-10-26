@@ -45,13 +45,21 @@
 //   [1] src f32 [C][H][W] [2] dst f16 [C][2H+2][2W+2]  (nearest 2x, 1 px zero border)
 //   grid (2H+2, 1, 1) threads (256, 1, 1)
 // kernel_vae_conv2d_small_oc             params KArgsVaeConv2d
-//   [1] w f32 [OC][IC][KH*KW]  [2] xp f16 [IC][PH][PW]  [3] dst f32 [OC][OH][OW]
+//   [1] w f16 [KH*KW][OC][IC] (tap major)  [2] xp f16 [IC][PH][PW]  [3] dst f32 [OC][OH][OW]
 //   [4] bias f32 [OC] (null if has_bias==0)  [5] residual f32 [OC][OH][OW] (null if unused)
-//   grid (OH, 1, 1) threads (256, 1, 1)   (PH = IH+pt+pb, PW = IW+pl+pr)
+//   grid (ceil(OW/256), OH, OC) threads (256, 1, 1)   (PH = IH+pt+pb, PW = IW+pl+pr)
+// kernel_vae_conv2d_tensor_3x3_*        params KArgsVaeConv2d, same weight layout
+//   grid (ceil(OW/64)*OH, ceil(OC/TM), 1) threads (128, 1, 1), TM = 16 / 96 / 128
+// kernel_vae_conv2d_1x1_64x64            params KArgsVaeConv2d
+//   [1] w f16 [OC][IC] [2] x f32 [IC][N] [3] dst f32 [OC][N]
+//   grid (ceil(N/64), ceil(OC/64), 1) threads (128, 1, 1)
 // kernel_vae_conv2d_1x1_small            params KArgsVaeConv2d
-//   [1] w f32 [OC][IC] [2] x f32 [IC][N] [3] dst f32 [OC][N]
+//   [1] w f16 [OC][IC] [2] x f32 [IC][N] [3] dst f32 [OC][N]
 //   [4] bias, [5] residual (null when unused)
 //   grid (ceil(N/256), 1, 1) threads (256, 1, 1), N = OH*OW
+// kernel_crop_2d_f32                     params KTileAcc {C, H, W, th, tw, y0, x0, pad0}
+//   [1] src f32 [C][H][W]  [2] dst_tile f32 [C][th][tw]
+//   grid (C, th, 1) threads (128, 1, 1)   (GPU tile crop out of the staged full image)
 // kernel_vae_mid_attn                    params KArgsVaeAttn {C, N, scale, pad0}
 //   [1] qkv f32 [3][C][N]  [2] dst f32 [C][N]     grid (ceil(N/32), 1, 1) threads 128
 // kernel_gaussian_weights_2d             params {C, th, tw, pad0, var, pad1}
@@ -122,51 +130,27 @@ struct KTileNorm {
 };
 
 // ---------------------------------------------------------------------------
-// weight cache: shaders consume F32 weights in [OC][IC][KH*KW] / [OC][IC] order,
-// the packer stores F16 [KH*KW][OC][IC] / F16 [OC][IC]. Converted once.
+// weight cache: every VAE conv kernel reads the packed F16 weights straight out of
+// the mmap, in the layout the packer wrote ([KH*KW][OC][IC] tap major for 3x3,
+// [OC][IC] for 1x1). Nothing is staged or converted on the host any more.
 // ---------------------------------------------------------------------------
-
-static inline float float_from_f16(uint16_t h) {
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            int e = -1;
-            while ((mant & 0x400u) == 0) {
-                mant <<= 1;
-                ++e;
-            }
-            mant &= 0x3FFu;
-            bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &bits, sizeof(f));
-    return f;
-}
 
 struct CachedConv {
     std::string name;
     const void* wt = nullptr; // F16 tap-major [KH*KW][OC][IC] straight from the weights file
-    gpu::Buf w;               // F32 [OC][IC][KH*KW] (3x3 scalar path) or [OC][IC] (1x1 paths)
     const void* bias = nullptr;
     int OC = 0, IC = 0, KH = 0, KW = 0;
     int taps() const { return KH * KW; }
     bool is_1x1() const { return KH == 1 && KW == 1; }
-    // Tensor-unit 3x3 (TM x 64, NK = 32): needs a whole number of 32-wide K chunks and an
-    // output channel count that is a multiple of the TM tile (the kernel clamps out-of-range
-    // rows instead of masking them). Stride 2 is not supported: the kernel views the padded
-    // input with a stride-2 innermost layout and the tensor units need contiguous rows.
+    // Tensor-unit 3x3 (TM x 64, NK = 32): needs a whole number of 32-wide K chunks (or the
+    // IC = 16 / OC % 96 case with the k-16 instantiation) and an output channel count that is a
+    // multiple of the TM tile, because the kernel clamps out-of-range rows instead of masking
+    // them. Stride 2 reads the polyphase plane kernel_vae_pad_poly2_f16 writes, so each tap is
+    // one contiguous phase; stride 1 reads the zero-padded plane directly.
     bool tensor3(int stride) const {
-        return KH == 3 && stride == 1 && IC % 32 == 0 && (OC % 96 == 0 || OC % 128 == 0);
+        return KH == 3 && (stride == 1 || stride == 2) &&
+               (IC % 32 == 0 || (IC == 16 && OC % 96 == 0)) &&
+               (OC % 96 == 0 || OC % 128 == 0 || OC == 16);
     }
     // Tensor-unit 1x1 (64 x 64) requires a multiple of 64 output channels (dynamic K).
     bool tensor1() const { return is_1x1() && OC % 64 == 0; }
@@ -175,52 +159,22 @@ struct CachedConv {
 // OC multiples of 96 use the 96-row instantiation, other multiples of 128 the 128-row one
 bool use_96x64(int OC) { return OC % 96 == 0; }
 
-// Build the F32 weight copy the scalar / 1x1 kernels need, on first use.
-void ensure_f32(gpu::Device& dev, CachedConv& c) {
-    if (c.w.ok()) return;
-    const int taps = c.taps();
-    c.w = dev.alloc(sizeof(float) * (size_t)c.OC * c.IC * taps);
-    if (!c.w.ok()) {
-        fprintf(stderr, "vae: weight staging allocation failed for '%s.weight'\n",
-                c.name.c_str());
-        abort();
-    }
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(c.wt);
-    float* dst = c.w.as<float>();
-    if (taps == 1) {
-        const size_t n = (size_t)c.OC * c.IC;
-        for (size_t i = 0; i < n; ++i) dst[i] = float_from_f16(src[i]);
-    } else {
-        for (int oc = 0; oc < c.OC; ++oc) {
-            for (int ic = 0; ic < c.IC; ++ic) {
-                for (int t = 0; t < taps; ++t) {
-                    dst[((size_t)oc * c.IC + ic) * taps + t] =
-                        float_from_f16(src[((size_t)t * c.OC + oc) * c.IC + ic]);
-                }
-            }
-        }
-    }
-}
-
 struct VaeConvCache {
     const SafetensorsFile* owner = nullptr;
     std::unordered_map<std::string, CachedConv> map;
 };
 
-VaeConvCache& conv_cache(const SafetensorsFile& weights, gpu::Device& dev) {
+VaeConvCache& conv_cache(const SafetensorsFile& weights) {
     static VaeConvCache cache;
     if (cache.owner != &weights) {
-        for (auto& kv : cache.map) {
-            if (kv.second.w.ok()) dev.free_buf(kv.second.w);
-        }
         cache.map.clear();
         cache.owner = &weights;
     }
     return cache;
 }
 
-CachedConv& get_conv(gpu::Device& dev, const SafetensorsFile& weights, const std::string& name) {
-    VaeConvCache& cache = conv_cache(weights, dev);
+CachedConv& get_conv(const SafetensorsFile& weights, const std::string& name) {
+    VaeConvCache& cache = conv_cache(weights);
     auto it = cache.map.find(name);
     if (it != cache.map.end()) return it->second;
 
@@ -255,7 +209,6 @@ CachedConv& get_conv(gpu::Device& dev, const SafetensorsFile& weights, const std
     c.name = name;
     c.bias = weights.has(name + ".bias") ? weights.get(name + ".bias").data : nullptr;
     c.wt = wt.data;
-    if (c.is_1x1()) ensure_f32(dev, c); // both 1x1 kernels read F32 weights
     auto res = cache.map.emplace(name, c);
     return res.first->second;
 }
@@ -275,8 +228,10 @@ void run_rmsnorm_pad(gpu::Device& dev, int C, int H, int W, const void* gamma, b
     p.pad_bottom = pb;
     p.pad_right = pr;
     p.apply_silu = silu ? 1 : 0;
-    dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16", (uint32_t)(H + pt + pb), 1, 1, 256, 1, 1, &p,
-                 sizeof(p), {src, gamma, dst_pad_f16});
+    const int PH = H + pt + pb;
+    const int PW = W + pl + pr;
+    dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16", (uint32_t)((PW + 7) / 8), (uint32_t)PH, 1,
+                 256, 1, 1, &p, sizeof(p), {src, gamma, dst_pad_f16});
 }
 
 void run_rmsnorm_f32(gpu::Device& dev, int C, int H, int W, const void* gamma, bool silu,
@@ -290,8 +245,8 @@ void run_rmsnorm_f32(gpu::Device& dev, int C, int H, int W, const void* gamma, b
     p.pad_bottom = 0;
     p.pad_right = 0;
     p.apply_silu = silu ? 1 : 0;
-    dev.dispatch("kernel_vae_rmsnorm_silu_f32", (uint32_t)H, 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {src, gamma, dst});
+    dev.dispatch("kernel_vae_rmsnorm_silu_f32", (uint32_t)((W + 7) / 8), (uint32_t)H, 1, 256, 1,
+                 1, &p, sizeof(p), {src, gamma, dst});
 }
 
 void run_pad_f16(gpu::Device& dev, int C, int H, int W, int pt, int pl, int pb, int pr,
@@ -305,14 +260,28 @@ void run_pad_f16(gpu::Device& dev, int C, int H, int W, int pt, int pl, int pb, 
     p.pad_bottom = pb;
     p.pad_right = pr;
     p.apply_silu = 0;
-    dev.dispatch("kernel_vae_pad_f16", (uint32_t)(H + pt + pb), 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {src, dst_pad_f16});
+    dev.dispatch("kernel_vae_pad_f16", (uint32_t)(H + pt + pb), (uint32_t)C, 1, 256, 1, 1, &p,
+                 sizeof(p), {src, dst_pad_f16});
+}
+
+void run_pad_poly2_f16(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_poly_f16) {
+    KArgsVaeNormPad p{};
+    p.C = C;
+    p.H = H;
+    p.W = W;
+    p.pad_top = 0;
+    p.pad_left = 0;
+    p.pad_bottom = 1;
+    p.pad_right = 1;
+    p.apply_silu = 0;
+    dev.dispatch("kernel_vae_pad_poly2_f16", (uint32_t)((H >> 1) + 1), (uint32_t)C, 1, 256, 1, 1,
+                 &p, sizeof(p), {src, dst_poly_f16});
 }
 
 void run_upsample2x(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_pad_f16) {
     KVaeUpsample p{C, H, W, 0};
-    dev.dispatch("kernel_vae_upsample2x_pad_f16", (uint32_t)(2 * H + 2), 1, 1, 256, 1, 1, &p,
-                 sizeof(p), {src, dst_pad_f16});
+    dev.dispatch("kernel_vae_upsample2x_pad_f16", (uint32_t)(2 * H + 2), (uint32_t)C, 1, 256, 1, 1,
+                 &p, sizeof(p), {src, dst_pad_f16});
 }
 
 // 3x3 (or KHxKW) convolution from a padded F16 plane.
@@ -337,21 +306,29 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
     p.clamp_m1_p1 = clamp ? 1 : 0;
     if (c.tensor3(stride)) {
         // tensor units: one threadgroup per 64 output columns of one row, TM output channels
-        const bool narrow = use_96x64(c.OC);
-        const int TM = narrow ? 96 : 128;
         const int TN = 64;
+        int TM = 128;
+        const char* kname = "kernel_vae_conv2d_tensor_3x3_128x64";
+        if (c.OC == 16) {
+            TM = 16;
+            kname = "kernel_vae_conv2d_tensor_3x3_16x64";
+        } else if (c.IC == 16 && use_96x64(c.OC)) {
+            TM = 96;
+            kname = "kernel_vae_conv2d_tensor_3x3_96x64_k16";
+        } else if (use_96x64(c.OC)) {
+            TM = 96;
+            kname = "kernel_vae_conv2d_tensor_3x3_96x64";
+        }
         const int tpr = (p.OW + TN - 1) / TN;
         const uint32_t gx = (uint32_t)(tpr * p.OH);
         const uint32_t gy = (uint32_t)((p.OC + TM - 1) / TM);
-        dev.dispatch(narrow ? "kernel_vae_conv2d_tensor_3x3_96x64"
-                            : "kernel_vae_conv2d_tensor_3x3_128x64",
-                     gx, gy, 1, 128, 1, 1, &p, sizeof(p),
+        dev.dispatch(kname, gx, gy, 1, 128, 1, 1, &p, sizeof(p),
                      {c.wt, xp_f16, out, c.bias, residual});
         return;
     }
-    ensure_f32(dev, c);
-    dev.dispatch("kernel_vae_conv2d_small_oc", (uint32_t)p.OH, 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {c.w.p, xp_f16, out, c.bias, residual});
+    dev.dispatch("kernel_vae_conv2d_small_oc", (uint32_t)((p.OW + 255) / 256), (uint32_t)p.OH,
+                 (uint32_t)p.OC, 256, 1, 1, &p, sizeof(p),
+                 {c.wt, xp_f16, out, c.bias, residual});
 }
 
 void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x,
@@ -378,11 +355,11 @@ void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x,
         const int TM = 64, TN = 64;
         dev.dispatch("kernel_vae_conv2d_1x1_64x64", (uint32_t)((n + TN - 1) / TN),
                      (uint32_t)((p.OC + TM - 1) / TM), 1, 128, 1, 1, &p, sizeof(p),
-                     {c.w.p, x, out, c.bias, residual});
+                     {c.wt, x, out, c.bias, residual});
         return;
     }
     dev.dispatch("kernel_vae_conv2d_1x1_small", (uint32_t)((n + 255) / 256), 1, 1, 256, 1, 1, &p,
-                 sizeof(p), {c.w.p, x, out, c.bias, residual});
+                 sizeof(p), {c.wt, x, out, c.bias, residual});
 }
 
 void run_mid_attn(gpu::Device& dev, int C, int N, const void* qkv, void* out) {
@@ -401,6 +378,14 @@ void run_tile_acc(gpu::Device& dev, int C, int H, int W, int th, int tw, int y0,
     KTileAcc p{C, H, W, th, tw, y0, x0, 0};
     dev.dispatch("kernel_tile_accumulate", (uint32_t)C, (uint32_t)th, 1, 128, 1, 1, &p, sizeof(p),
                  {tile, gw, acc, wacc});
+}
+
+// [C][H][W] -> [C][th][tw] tile at (y0, x0), on the GPU.
+void run_crop(gpu::Device& dev, int C, int H, int W, int th, int tw, int y0, int x0,
+              const void* src, void* dst) {
+    KTileAcc p{C, H, W, th, tw, y0, x0, 0};
+    dev.dispatch("kernel_crop_2d_f32", (uint32_t)C, (uint32_t)th, 1, 128, 1, 1, &p, sizeof(p),
+                 {src, dst});
 }
 
 void run_tile_norm(gpu::Device& dev, int C, int H, int W, const void* acc, const void* wacc,
@@ -436,7 +421,7 @@ void release_scratch(VaeScratch& s, gpu::Device& dev) {
 }
 
 void ensure_scratch(gpu::Device& dev, VaeScratch& s, int64_t max_pix, int tile_h, int tile_w) {
-    if (s.max_pix == max_pix && s.in.ok() && s.xp.ok()) return;
+    if (s.max_pix >= max_pix && s.in.ok() && s.xp.ok()) return;
     release_scratch(s, dev);
     const size_t f = sizeof(float);
     // padded F16 conv input. The largest plane is the last 2x upsample staging,
@@ -467,13 +452,13 @@ void res_block(gpu::Device& dev, const SafetensorsFile& w, const std::string& p,
                int IC, int OC, int H, int Wd) {
     const float* resid = cur;
     if (IC != OC) {
-        run_conv1(dev, get_conv(dev, w, p + ".conv_shortcut"), H, Wd, cur, nullptr, S);
+        run_conv1(dev, get_conv(w, p + ".conv_shortcut"), H, Wd, cur, nullptr, S);
         resid = S;
     }
     run_rmsnorm_pad(dev, IC, H, Wd, w.get(p + ".norm1.gamma").data, true, 1, 1, 1, 1, cur, xp);
-    run_conv3(dev, get_conv(dev, w, p + ".conv1"), H, Wd, 1, 1, 1, 1, 1, xp, nullptr, T, 0);
+    run_conv3(dev, get_conv(w, p + ".conv1"), H, Wd, 1, 1, 1, 1, 1, xp, nullptr, T, 0);
     run_rmsnorm_pad(dev, OC, H, Wd, w.get(p + ".norm2.gamma").data, true, 1, 1, 1, 1, T, xp);
-    run_conv3(dev, get_conv(dev, w, p + ".conv2"), H, Wd, 1, 1, 1, 1, 1, xp, resid, nxt, 0);
+    run_conv3(dev, get_conv(w, p + ".conv2"), H, Wd, 1, 1, 1, 1, 1, xp, resid, nxt, 0);
 }
 
 void attention_block(gpu::Device& dev, const SafetensorsFile& w, const std::string& p,
@@ -481,9 +466,9 @@ void attention_block(gpu::Device& dev, const SafetensorsFile& w, const std::stri
     // identity = cur; x = RMSNorm2D(x); qkv = to_qkv(x); attn; proj + identity
     // (three distinct buffers: the 1x1 convs and the attention read and write the same extents)
     run_rmsnorm_f32(dev, C, H, Wd, w.get(p + ".norm.gamma").data, false, cur, T);
-    run_conv1(dev, get_conv(dev, w, p + ".to_qkv"), H, Wd, T, nullptr, Q); // [3C][N] = [3][C][N]
+    run_conv1(dev, get_conv(w, p + ".to_qkv"), H, Wd, T, nullptr, Q); // [3C][N] = [3][C][N]
     run_mid_attn(dev, C, H * Wd, Q, T);
-    run_conv1(dev, get_conv(dev, w, p + ".proj"), H, Wd, T, cur, nxt);
+    run_conv1(dev, get_conv(w, p + ".proj"), H, Wd, T, cur, nxt);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +488,7 @@ std::vector<int> make_tile_grid(int length, int tile, int overlap) {
 
 void tile_params(int tile_size_px, int tile_overlap_px, int lh, int lw, int& lt, int& ov) {
     lt = std::max(tile_size_px / AE_FACTOR, 1);
-    ov = std::max(tile_overlap_px / AE_FACTOR, lt / 8);
+    ov = std::max(tile_overlap_px / AE_FACTOR, 1);
     lt = std::min(lt, std::min(lh, lw));
     ov = std::min(ov, lt - 1);
 }
@@ -544,14 +529,14 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
 
     int h = IH, wd = IW;
     run_pad_f16(dev, 3, h, wd, 1, 1, 1, 1, s.in.p, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.encoder.conv_in"), h, wd, 1, 1, 1, 1, 1, xp, nullptr, A, 0);
+    run_conv3(dev, get_conv(w, "vae.encoder.conv_in"), h, wd, 1, 1, 1, 1, 1, xp, nullptr, A, 0);
 
     // down_blocks.0, .1 : 96 -> 96
     res_block(dev, w, "vae.encoder.down_blocks.0", A, B, T, S, xp, 96, 96, h, wd);
     res_block(dev, w, "vae.encoder.down_blocks.1", B, A, T, S, xp, 96, 96, h, wd);
     // down_blocks.2 : ZeroPad2d((0,1,0,1)) + 3x3 stride 2, 96 -> 96
-    run_pad_f16(dev, 96, h, wd, 0, 0, 1, 1, A, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.encoder.down_blocks.2.resample.1"), h, wd, 2, 0, 0, 1, 1,
+    run_pad_poly2_f16(dev, 96, h, wd, A, xp);
+    run_conv3(dev, get_conv(w, "vae.encoder.down_blocks.2.resample.1"), h, wd, 2, 0, 0, 1, 1,
               xp, nullptr, B, 0);
     h /= 2;
     wd /= 2;
@@ -559,8 +544,8 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.encoder.down_blocks.3", B, A, T, S, xp, 96, 192, h, wd);
     res_block(dev, w, "vae.encoder.down_blocks.4", A, B, T, S, xp, 192, 192, h, wd);
     // down_blocks.5 : Downsample 192 -> 192
-    run_pad_f16(dev, 192, h, wd, 0, 0, 1, 1, B, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.encoder.down_blocks.5.resample.1"), h, wd, 2, 0, 0, 1, 1,
+    run_pad_poly2_f16(dev, 192, h, wd, B, xp);
+    run_conv3(dev, get_conv(w, "vae.encoder.down_blocks.5.resample.1"), h, wd, 2, 0, 0, 1, 1,
               xp, nullptr, A, 0);
     h /= 2;
     wd /= 2;
@@ -568,8 +553,8 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.encoder.down_blocks.6", A, B, T, S, xp, 192, 384, h, wd);
     res_block(dev, w, "vae.encoder.down_blocks.7", B, A, T, S, xp, 384, 384, h, wd);
     // down_blocks.8 : Downsample 384 -> 384
-    run_pad_f16(dev, 384, h, wd, 0, 0, 1, 1, A, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.encoder.down_blocks.8.resample.1"), h, wd, 2, 0, 0, 1, 1,
+    run_pad_poly2_f16(dev, 384, h, wd, A, xp);
+    run_conv3(dev, get_conv(w, "vae.encoder.down_blocks.8.resample.1"), h, wd, 2, 0, 0, 1, 1,
               xp, nullptr, B, 0);
     h /= 2;
     wd /= 2;
@@ -583,7 +568,7 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     // norm_out (RMSNorm2D + SiLU) -> conv_out(384 -> 16)
     run_rmsnorm_pad(dev, 384, h, wd, w.get("vae.encoder.norm_out.gamma").data, true, 1, 1, 1, 1, A,
                     xp);
-    run_conv3(dev, get_conv(dev, w, "vae.encoder.conv_out"), h, wd, 1, 1, 1, 1, 1, xp, nullptr,
+    run_conv3(dev, get_conv(w, "vae.encoder.conv_out"), h, wd, 1, 1, 1, 1, 1, xp, nullptr,
               s.out.as<float>(), 0);
 }
 
@@ -601,9 +586,9 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     int h = lt, wd = lt;
 
     // post_quant_conv (1x1 16 -> 16) then conv_in (3x3 16 -> 384)
-    run_conv1(dev, get_conv(dev, w, "vae.post_quant_conv"), h, wd, s.in.p, nullptr, A);
+    run_conv1(dev, get_conv(w, "vae.post_quant_conv"), h, wd, s.in.p, nullptr, A);
     run_pad_f16(dev, 16, h, wd, 1, 1, 1, 1, A, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.decoder.conv_in"), h, wd, 1, 1, 1, 1, 1, xp, nullptr, B, 0);
+    run_conv3(dev, get_conv(w, "vae.decoder.conv_in"), h, wd, 1, 1, 1, 1, 1, xp, nullptr, B, 0);
     // mid_block
     res_block(dev, w, "vae.decoder.mid_block.resnets.0", B, A, T, S, xp, 384, 384, h, wd);
     attention_block(dev, w, "vae.decoder.mid_block.attentions.0", A, B, T, S, 384, h, wd);
@@ -615,7 +600,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.decoder.up_blocks.0.resnets.1", B, A, T, S, xp, 384, 384, h, wd);
     res_block(dev, w, "vae.decoder.up_blocks.0.resnets.2", A, B, T, S, xp, 384, 384, h, wd);
     run_upsample2x(dev, 384, h, wd, B, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.decoder.up_blocks.0.upsamplers.0.resample.1"), 2 * h,
+    run_conv3(dev, get_conv(w, "vae.decoder.up_blocks.0.upsamplers.0.resample.1"), 2 * h,
               2 * wd, 1, 1, 1, 1, 1, xp, nullptr, A, 0);
     h *= 2;
     wd *= 2;
@@ -625,7 +610,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.decoder.up_blocks.1.resnets.1", B, A, T, S, xp, 384, 384, h, wd);
     res_block(dev, w, "vae.decoder.up_blocks.1.resnets.2", A, B, T, S, xp, 384, 384, h, wd);
     run_upsample2x(dev, 384, h, wd, B, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.decoder.up_blocks.1.upsamplers.0.resample.1"), 2 * h,
+    run_conv3(dev, get_conv(w, "vae.decoder.up_blocks.1.upsamplers.0.resample.1"), 2 * h,
               2 * wd, 1, 1, 1, 1, 1, xp, nullptr, A, 0);
     h *= 2;
     wd *= 2;
@@ -635,7 +620,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.decoder.up_blocks.2.resnets.1", B, A, T, S, xp, 192, 192, h, wd);
     res_block(dev, w, "vae.decoder.up_blocks.2.resnets.2", A, B, T, S, xp, 192, 192, h, wd);
     run_upsample2x(dev, 192, h, wd, B, xp);
-    run_conv3(dev, get_conv(dev, w, "vae.decoder.up_blocks.2.upsamplers.0.resample.1"), 2 * h,
+    run_conv3(dev, get_conv(w, "vae.decoder.up_blocks.2.upsamplers.0.resample.1"), 2 * h,
               2 * wd, 1, 1, 1, 1, 1, xp, nullptr, A, 0);
     h *= 2;
     wd *= 2;
@@ -648,7 +633,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     // norm_out (RMSNorm2D + SiLU) -> conv_out(96 -> 3) + clamp(-1, 1)
     run_rmsnorm_pad(dev, 96, h, wd, w.get("vae.decoder.norm_out.gamma").data, true, 1, 1, 1, 1, B,
                     xp);
-    run_conv3(dev, get_conv(dev, w, "vae.decoder.conv_out"), h, wd, 1, 1, 1, 1, 1, xp, nullptr,
+    run_conv3(dev, get_conv(w, "vae.decoder.conv_out"), h, wd, 1, 1, 1, 1, 1, xp, nullptr,
               s.out.as<float>(), 1);
 }
 
@@ -694,7 +679,7 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
         w_pos = make_tile_grid(lw_p, lt, ov);
     }
 
-    VaeScratch s;
+    static VaeScratch s;
     const int tile_h = single ? lh_p : lt;
     const int tile_w = single ? lw_p : lt;
     const int64_t tile_pix = (int64_t)tile_h * AE_FACTOR * tile_w * AE_FACTOR;
@@ -702,44 +687,63 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     const int lc = 16;
     const int th = tile_h, tw = tile_w;
-    gpu::Buf acc = dev.alloc(sizeof(float) * (size_t)lc * lh_p * lw_p);
-    gpu::Buf wacc = dev.alloc(sizeof(float) * (size_t)lh_p * lw_p);
-    gpu::Buf gw = dev.alloc(sizeof(float) * (size_t)lc * th * tw);
-    gpu::Buf lat = dev.alloc(sizeof(float) * (size_t)lc * lh_p * lw_p);
-    if (!acc.ok() || !wacc.ok() || !gw.ok() || !lat.ok()) {
+    auto ensure_buf = [&](gpu::Buf& b, size_t need) -> gpu::Buf& {
+        if (!b.ok() || b.bytes < need) {
+            if (b.ok()) dev.free_buf(b);
+            b = dev.alloc(need);
+        }
+        return b;
+    };
+    static gpu::Buf s_acc, s_wacc, s_gw, s_lat;
+    gpu::Buf& acc = ensure_buf(s_acc, sizeof(float) * (size_t)lc * lh_p * lw_p);
+    gpu::Buf& wacc = ensure_buf(s_wacc, sizeof(float) * (size_t)lh_p * lw_p);
+    gpu::Buf& gw = ensure_buf(s_gw, sizeof(float) * (size_t)lc * th * tw);
+    gpu::Buf& lat = ensure_buf(s_lat, sizeof(float) * (size_t)lc * lh_p * lw_p);
+    static gpu::Buf s_src; // the whole padded image, uploaded once
+    gpu::Buf& src_g = ensure_buf(s_src, sizeof(float) * (size_t)3 * Hp * Wp);
+    if (!acc.ok() || !wacc.ok() || !gw.ok() || !lat.ok() || !src_g.ok()) {
         fprintf(stderr, "vae encode: blend buffers allocation failed\n");
         abort();
     }
+    memset(acc.p, 0, sizeof(float) * (size_t)lc * lh_p * lw_p);
+    memset(wacc.p, 0, sizeof(float) * (size_t)lh_p * lw_p);
+    memcpy(src_g.p, src, sizeof(float) * (size_t)3 * Hp * Wp);
     run_gauss2d(dev, lc, th, tw, gw.p);
 
     float* in = s.in.as<float>();
     const float* out = s.out.as<float>();
+    const int tile_px_h = th * AE_FACTOR;
+    const int tile_px_w = tw * AE_FACTOR;
 
+    // one command buffer carries up to kTilesPerCommit tiles: the dispatches inside an
+    // encoder are serial, so the shared scratch is reused safely and the CPU only waits
+    // once every eight tiles.
+    constexpr int kTilesPerCommit = 8;
+    int issued = 0;
+    bool open = false;
     for (int hi : h_pos) {
         for (int wi : w_pos) {
-            for (int c = 0; c < 3; ++c) {
-                const float* srow = src + (size_t)c * Hp * Wp + (size_t)(hi * AE_FACTOR) * Wp +
-                                    (size_t)(wi * AE_FACTOR);
-                float* drow = in + (size_t)c * th * AE_FACTOR * tw * AE_FACTOR;
-                for (int y = 0; y < th * AE_FACTOR; ++y) {
-                    memcpy(drow + (size_t)y * tw * AE_FACTOR, srow + (size_t)y * Wp,
-                           sizeof(float) * (size_t)tw * AE_FACTOR);
-                }
+            if (!open) {
+                dev.begin();
+                open = true;
             }
-            dev.begin();
-            encode_tile(dev, weights, s, th * AE_FACTOR, tw * AE_FACTOR);
+            run_crop(dev, 3, Hp, Wp, tile_px_h, tile_px_w, hi * AE_FACTOR, wi * AE_FACTOR,
+                     src_g.p, in);
+            encode_tile(dev, weights, s, tile_px_h, tile_px_w);
             run_tile_acc(dev, lc, lh_p, lw_p, th, tw, hi, wi, out, gw.p, acc.p, wacc.p);
-            dev.commit();
+            if (++issued == kTilesPerCommit) {
+                dev.commit();
+                issued = 0;
+                open = false;
+            }
         }
     }
+    if (open) dev.commit();
 
     dev.begin();
     run_tile_norm(dev, lc, lh_p, lw_p, acc.p, wacc.p, lat.p);
     dev.commit();
     memcpy(out_latent, lat.p, sizeof(float) * (size_t)lc * lh * lw);
-
-    for (gpu::Buf* b : {&acc, &wacc, &gw, &lat}) dev.free_buf(*b);
-    release_scratch(s, dev);
 }
 
 // ---------------------------------------------------------------------------
@@ -772,7 +776,7 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
         w_pos = make_tile_grid(lw, lt, ov);
     }
 
-    VaeScratch s;
+    static VaeScratch s;
     const int tile_lh = single ? lh : lt;
     const int tile_lw = single ? lw : lt;
     const int64_t tile_pix = (int64_t)tile_lh * AE_FACTOR * tile_lw * AE_FACTOR;
@@ -780,44 +784,58 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     const int ph = tile_lh * AE_FACTOR;
     const int pw = tile_lw * AE_FACTOR;
-    gpu::Buf acc = dev.alloc(sizeof(float) * 3 * (size_t)out_h * out_w);
-    gpu::Buf wacc = dev.alloc(sizeof(float) * (size_t)out_h * out_w);
-    gpu::Buf gw = dev.alloc(sizeof(float) * 3 * (size_t)ph * pw);
-    gpu::Buf pix = dev.alloc(sizeof(float) * 3 * (size_t)out_h * out_w);
-    if (!acc.ok() || !wacc.ok() || !gw.ok() || !pix.ok()) {
+    auto ensure_buf = [&](gpu::Buf& b, size_t need) -> gpu::Buf& {
+        if (!b.ok() || b.bytes < need) {
+            if (b.ok()) dev.free_buf(b);
+            b = dev.alloc(need);
+        }
+        return b;
+    };
+    static gpu::Buf s_acc, s_wacc, s_gw, s_pix;
+    gpu::Buf& acc = ensure_buf(s_acc, sizeof(float) * 3 * (size_t)out_h * out_w);
+    gpu::Buf& wacc = ensure_buf(s_wacc, sizeof(float) * (size_t)out_h * out_w);
+    gpu::Buf& gw = ensure_buf(s_gw, sizeof(float) * 3 * (size_t)ph * pw);
+    gpu::Buf& pix = ensure_buf(s_pix, sizeof(float) * 3 * (size_t)out_h * out_w);
+    static gpu::Buf s_src; // the whole latent canvas, uploaded once
+    gpu::Buf& src_g = ensure_buf(s_src, sizeof(float) * (size_t)16 * lh * lw);
+    if (!acc.ok() || !wacc.ok() || !gw.ok() || !pix.ok() || !src_g.ok()) {
         fprintf(stderr, "vae decode: blend buffers allocation failed\n");
         abort();
     }
+    memset(acc.p, 0, sizeof(float) * 3 * (size_t)out_h * out_w);
+    memset(wacc.p, 0, sizeof(float) * (size_t)out_h * out_w);
+    memcpy(src_g.p, sr_latent, sizeof(float) * (size_t)16 * lh * lw);
     run_gauss2d(dev, 3, ph, pw, gw.p);
 
     float* in = s.in.as<float>();
     const float* out = s.out.as<float>();
 
+    constexpr int kTilesPerCommit = 8;
+    int issued = 0;
+    bool open = false;
     for (int hi : h_pos) {
         for (int wi : w_pos) {
-            for (int c = 0; c < 16; ++c) {
-                const float* srow = sr_latent + ((size_t)c * lh + hi) * lw + wi;
-                float* drow = in + (size_t)c * tile_lh * tile_lw;
-                for (int y = 0; y < tile_lh; ++y) {
-                    memcpy(drow + (size_t)y * tile_lw, srow + (size_t)y * lw,
-                           sizeof(float) * (size_t)tile_lw);
-                }
+            if (!open) {
+                dev.begin();
+                open = true;
             }
-            dev.begin();
+            run_crop(dev, 16, lh, lw, tile_lh, tile_lw, hi, wi, src_g.p, in);
             decode_tile(dev, weights, s, tile_lh);
             run_tile_acc(dev, 3, out_h, out_w, ph, pw, hi * AE_FACTOR, wi * AE_FACTOR, out, gw.p,
                          acc.p, wacc.p);
-            dev.commit();
+            if (++issued == kTilesPerCommit) {
+                dev.commit();
+                issued = 0;
+                open = false;
+            }
         }
     }
+    if (open) dev.commit();
 
     dev.begin();
     run_tile_norm(dev, 3, out_h, out_w, acc.p, wacc.p, pix.p);
     dev.commit();
     memcpy(out_rgb, pix.p, sizeof(float) * 3 * (size_t)out_h * out_w);
-
-    for (gpu::Buf* b : {&acc, &wacc, &gw, &pix}) dev.free_buf(*b);
-    release_scratch(s, dev);
 }
 
 } // namespace vosr

@@ -43,8 +43,9 @@ namespace vosr {
 struct RunOptions {
     std::string weights_path;
     std::string metallib_path;
-    std::string input_path;
-    std::string output_path;
+    std::vector<std::string> inputs;  // every input is paired with one output
+    std::vector<std::string> outputs;
+    bool warmup = false;
     VosrConfig cfg;
 };
 
@@ -270,13 +271,12 @@ void run_resize_rgb(gpu::Device& dev, int C, int IH, int IW, int OH, int OW, con
 // ---------------------------------------------------------------------------
 
 int run_vosr(const RunOptions& opt, VosrTimings* timings) {
-    VosrTimings tm;
     const double t_start = now_ms();
-
-    if (opt.cfg.dump_dir.size()) ensure_dir(opt.cfg.dump_dir);
-    {
-        const size_t slash = opt.output_path.find_last_of('/');
-        if (slash != std::string::npos && slash > 0) ensure_dir(opt.output_path.substr(0, slash));
+    const size_t nimg = opt.inputs.size();
+    if (nimg == 0 || opt.outputs.size() != nimg) {
+        fprintf(stderr, "vosr: %zu input(s) and %zu output(s); every -i needs one -o\n", nimg,
+                opt.outputs.size());
+        return 1;
     }
 
     gpu::Device dev;
@@ -291,275 +291,333 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         return 1;
     }
     fprintf(stderr, "vosr: weights %.1f MiB\n", (double)weights.file_bytes() / (1024.0 * 1024.0));
+    const double load_ms = now_ms() - t_start;
 
-    // ---- input image ----
-    std::vector<float> src01;
-    int W0 = 0, H0 = 0;
-    if (!load_image_rgb(opt.input_path, src01, W0, H0)) return 1;
-    const int up = std::max(1, opt.cfg.upscale);
-    int Ht = H0 * up;
-    int Wt = W0 * up;
-    fprintf(stderr, "vosr: input %dx%d -> %dx%d (upscale %d)\n", W0, H0, Wt, Ht, up);
-    tm.load_ms = now_ms() - t_start;
+    // One weight load and one GPU workspace serve every image of the run: the model stays
+    // resident, the pipelines are already compiled after the first image, and the wavelet
+    // buffers are only re-allocated when a later image is larger.
+    auto process_one = [&](size_t idx, VosrTimings& acc) -> int {
+        const double t_pass = now_ms();
+        VosrTimings t; // this image only; the pass sum is added to `acc` at the end
+        const std::string& in_path = opt.inputs[idx];
+        const std::string& out_path = opt.outputs[idx];
+        const std::string dump_dir =
+            opt.cfg.dump_dir.empty() ? std::string()
+                                     : (nimg > 1 ? opt.cfg.dump_dir + "/img" + std::to_string(idx)
+                                                 : opt.cfg.dump_dir);
+        if (!dump_dir.empty()) ensure_dir(dump_dir);
+        {
+            const size_t slash = out_path.find_last_of('/');
+            if (slash != std::string::npos && slash > 0) ensure_dir(out_path.substr(0, slash));
+        }
 
-    // ---- GPU PIL-bicubic resize of the LQ image to the working resolution ----
-    gpu::Buf g_src = dev.alloc(sizeof(float) * (size_t)3 * H0 * W0);
-    gpu::Buf g_lq01 = dev.alloc(sizeof(float) * (size_t)3 * Ht * Wt);
-    if (!g_src.ok() || !g_lq01.ok()) {
-        fprintf(stderr, "vosr: input buffers allocation failed\n");
-        return 1;
-    }
-    memcpy(g_src.p, src01.data(), sizeof(float) * (size_t)3 * H0 * W0);
-    dev.begin();
-    run_resize_rgb(dev, 3, H0, W0, Ht, Wt, g_src.p, g_lq01.p);
-    dev.commit();
-    dev.free_buf(g_src);
+        auto ensure = [&](gpu::Buf& b, size_t need) -> gpu::Buf& {
+            if (!b.ok() || b.bytes < need) {
+                if (b.ok()) dev.free_buf(b);
+                b = dev.alloc(need);
+            }
+            return b;
+        };
 
-    int lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
-    int lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
-    const int lh0 = lh, lw0 = lw; // unpadded latent, defines the final output crop
+        // ---- input image ----
+        std::vector<float> src01;
+        int W0 = 0, H0 = 0;
+        if (!load_image_rgb(in_path, src01, W0, H0)) return 1;
+        const int up = std::max(1, opt.cfg.upscale);
+        int Ht = H0 * up;
+        int Wt = W0 * up;
+        fprintf(stderr, "vosr: input %dx%d -> %dx%d (upscale %d)\n", W0, H0, Wt, Ht, up);
 
-    // ---- the DiT shaders implement the 64 latent px training tile only ----
-    if (lh < DIT_TILE_LATENT || lw < DIT_TILE_LATENT) {
-        const int need_h = std::max(Ht, DIT_TILE_LATENT * AE_FACTOR);
-        const int need_w = std::max(Wt, DIT_TILE_LATENT * AE_FACTOR);
-        gpu::Buf g_pad = dev.alloc(sizeof(float) * (size_t)3 * need_h * need_w);
-        if (!g_pad.ok()) {
-            fprintf(stderr, "vosr: padded input allocation failed\n");
+        // ---- GPU PIL-bicubic resize of the LQ image to the working resolution ----
+        static gpu::Buf s_img, s_lq, s_lqpad;
+        gpu::Buf& g_img = ensure(s_img, sizeof(float) * (size_t)3 * H0 * W0);
+        gpu::Buf& g_lq01 = ensure(s_lq, sizeof(float) * (size_t)3 * Ht * Wt);
+        if (!g_img.ok() || !g_lq01.ok()) {
+            fprintf(stderr, "vosr: input buffers allocation failed\n");
             return 1;
         }
+        memcpy(g_img.p, src01.data(), sizeof(float) * (size_t)3 * H0 * W0);
         dev.begin();
-        // edge-clamp replicate: resize with the src and dst given the same extents is not a
-        // crop, so grow by resampling the already resized image onto the padded canvas
-        run_resize_rgb(dev, 3, Ht, Wt, need_h, need_w, g_lq01.p, g_pad.p);
+        run_resize_rgb(dev, 3, H0, W0, Ht, Wt, g_img.p, g_lq01.p);
         dev.commit();
-        dev.free_buf(g_lq01);
-        g_lq01 = g_pad;
-        fprintf(stderr,
-                "vosr: warning: latent %dx%d is below the %d px DiT tile; the working image is "
-                "padded to %dx%d and the output cropped back\n",
-                lw0, lh0, DIT_TILE_LATENT, need_w, need_h);
-        Ht = need_h;
-        Wt = need_w;
-        lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
-        lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
-    }
-    fprintf(stderr, "vosr: latent %dx%d (%d ch)\n", lw, lh, LAT_CH);
 
-    const size_t lq_elems = (size_t)3 * Ht * Wt;
-    std::vector<float> lq01(lq_elems);
-    memcpy(lq01.data(), g_lq01.p, sizeof(float) * lq_elems);
-    std::vector<float> lq(lq_elems);
-    for (size_t i = 0; i < lq_elems; ++i) lq[i] = lq01[i] * 2.0f - 1.0f;
-    tm.resize_ms = now_ms() - t_start - tm.load_ms;
+        int lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
+        int lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
+        const int lh0 = lh, lw0 = lw; // unpadded latent, defines the final output crop
 
-    // ---- DiT tile grid (latent space) ----
-    const int lt_size = DIT_TILE_LATENT;
-    const int lt_overlap = std::max(1, std::min(opt.cfg.tile_overlap / AE_FACTOR, lt_size - 1));
-    if (opt.cfg.tile_size != 0 && opt.cfg.tile_size != DIT_TILE_LATENT * AE_FACTOR) {
-        fprintf(stderr,
-                "vosr: warning: --tile-size %d ignored, the DiT kernels implement the %d px "
-                "training tile\n",
-                opt.cfg.tile_size, DIT_TILE_LATENT * AE_FACTOR);
-    }
-    std::vector<int> h_pos = make_tile_grid(lh, lt_size, lt_overlap, opt.cfg.even_tiles);
-    std::vector<int> w_pos = make_tile_grid(lw, lt_size, lt_overlap, opt.cfg.even_tiles);
-    std::vector<std::pair<int, int>> tiles;
-    tiles.reserve(h_pos.size() * w_pos.size());
-    for (int hi : h_pos) {
-        for (int wi : w_pos) tiles.emplace_back(hi, wi);
-    }
-    const int ntiles = (int)tiles.size();
-    fprintf(stderr, "vosr: dit grid %zux%zu (tile %d, overlap %d) = %d tiles, batch %d\n",
-            h_pos.size(), w_pos.size(), lt_size, lt_overlap, ntiles,
-            std::max(1, opt.cfg.batch_tiles));
-
-    // dump helper: a requested dump that cannot be written is a failure
-    auto dump = [&](const char* name, const void* data, size_t count, size_t elem) -> bool {
-        if (opt.cfg.dump_dir.empty()) return true;
-        const std::string path = opt.cfg.dump_dir + "/" + name;
-        FILE* f = fopen(path.c_str(), "wb");
-        if (!f) {
-            fprintf(stderr, "vosr: cannot write '%s'\n", path.c_str());
-            return false;
+        // ---- the DiT shaders implement the 64 latent px training tile only ----
+        gpu::Buf* lq_gpu = &g_lq01;
+        if (lh < DIT_TILE_LATENT || lw < DIT_TILE_LATENT) {
+            const int need_h = std::max(Ht, DIT_TILE_LATENT * AE_FACTOR);
+            const int need_w = std::max(Wt, DIT_TILE_LATENT * AE_FACTOR);
+            gpu::Buf& g_pad = ensure(s_lqpad, sizeof(float) * (size_t)3 * need_h * need_w);
+            if (!g_pad.ok()) {
+                fprintf(stderr, "vosr: padded input allocation failed\n");
+                return 1;
+            }
+            dev.begin();
+            // edge-clamp replicate: resize with the src and dst given the same extents is not
+            // a crop, so grow by resampling the already resized image onto the padded canvas
+            run_resize_rgb(dev, 3, Ht, Wt, need_h, need_w, g_lq01.p, g_pad.p);
+            dev.commit();
+            lq_gpu = &g_pad;
+            fprintf(stderr,
+                    "vosr: warning: latent %dx%d is below the %d px DiT tile; the working image "
+                    "is padded to %dx%d and the output cropped back\n",
+                    lw0, lh0, DIT_TILE_LATENT, need_w, need_h);
+            Ht = need_h;
+            Wt = need_w;
+            lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
+            lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
         }
-        const size_t n = fwrite(data, elem, count, f);
-        fclose(f);
-        if (n != count) {
-            fprintf(stderr, "vosr: short write to '%s'\n", path.c_str());
-            return false;
+        fprintf(stderr, "vosr: latent %dx%d (%d ch)\n", lw, lh, LAT_CH);
+
+        const size_t lq_elems = (size_t)3 * Ht * Wt;
+        std::vector<float> lq01(lq_elems);
+        memcpy(lq01.data(), lq_gpu->p, sizeof(float) * lq_elems);
+        std::vector<float> lq(lq_elems);
+        for (size_t i = 0; i < lq_elems; ++i) lq[i] = lq01[i] * 2.0f - 1.0f;
+        t.resize_ms = now_ms() - t_pass;
+
+        // ---- DiT tile grid (latent space) ----
+        const int lt_size = DIT_TILE_LATENT;
+        const int lt_overlap = std::max(1, std::min(opt.cfg.tile_overlap / AE_FACTOR, lt_size - 1));
+        if (opt.cfg.tile_size != 0 && opt.cfg.tile_size != DIT_TILE_LATENT * AE_FACTOR) {
+            fprintf(stderr,
+                    "vosr: warning: --tile-size %d ignored, the DiT kernels implement the %d px "
+                    "training tile\n",
+                    opt.cfg.tile_size, DIT_TILE_LATENT * AE_FACTOR);
         }
-        return true;
+        std::vector<int> h_pos = make_tile_grid(lh, lt_size, lt_overlap, opt.cfg.even_tiles);
+        std::vector<int> w_pos = make_tile_grid(lw, lt_size, lt_overlap, opt.cfg.even_tiles);
+        std::vector<std::pair<int, int>> tiles;
+        tiles.reserve(h_pos.size() * w_pos.size());
+        for (int hi : h_pos) {
+            for (int wi : w_pos) tiles.emplace_back(hi, wi);
+        }
+        const int ntiles = (int)tiles.size();
+        fprintf(stderr, "vosr: dit grid %zux%zu (tile %d, overlap %d) = %d tiles, batch %d\n",
+                h_pos.size(), w_pos.size(), lt_size, lt_overlap, ntiles,
+                std::max(1, opt.cfg.batch_tiles));
+
+        // dump helper: a requested dump that cannot be written is a failure
+        auto dump = [&](const char* name, const void* data, size_t count, size_t elem) -> bool {
+            if (dump_dir.empty()) return true;
+            const std::string path = dump_dir + "/" + name;
+            FILE* f = fopen(path.c_str(), "wb");
+            if (!f) {
+                fprintf(stderr, "vosr: cannot write '%s'\n", path.c_str());
+                return false;
+            }
+            const size_t n = fwrite(data, elem, count, f);
+            fclose(f);
+            if (n != count) {
+                fprintf(stderr, "vosr: short write to '%s'\n", path.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        // ---- VAE encode ----
+        double t_stage = now_ms();
+        std::vector<float> latent((size_t)LAT_CH * lh * lw, 0.0f);
+        run_vae_encode_tiled(dev, weights, lq.data(), Ht, Wt, latent.data(), lh, lw,
+                             opt.cfg.vae_tile_size, opt.cfg.vae_tile_overlap);
+        t.vae_encode_ms = now_ms() - t_stage;
+        if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float)) ||
+            !dump("lq_rgb.bin", lq.data(), lq.size(), sizeof(float)) ||
+            !dump("lq_rgb01.bin", lq01.data(), lq01.size(), sizeof(float))) {
+            return 1;
+        }
+
+        // ---- DINOv2 + mlp_ca -> z_ca ----
+        t_stage = now_ms();
+        const bool dit_i8 = weights.has("dit.blocks.0.attn.qkv.weight") &&
+                            weights.get("dit.blocks.0.attn.qkv.weight").dtype == "I8";
+        const size_t zca_tile = (size_t)Z_CA_TOKENS * DIT_DIM;
+        std::vector<float> z_ca((size_t)ntiles * zca_tile, 0.0f);
+        std::vector<int8_t> z_ca_q;
+        std::vector<float> z_ca_scale;
+        if (dit_i8) {
+            z_ca_q.assign((size_t)ntiles * zca_tile, 0);
+            z_ca_scale.assign((size_t)ntiles * Z_CA_TOKENS, 0.0f);
+        }
+        run_dinov2_and_mlp_ca_batched(dev, weights, lq.data(), Ht, Wt, tiles, lt_size,
+                                      opt.cfg.batch_tiles, z_ca.data(),
+                                      dit_i8 ? z_ca_q.data() : nullptr,
+                                      dit_i8 ? z_ca_scale.data() : nullptr);
+        t.dinov2_ms = now_ms() - t_stage;
+        if (!dump("dino_z_ca.bin", z_ca.data(), z_ca.size(), sizeof(float))) return 1;
+
+        // ---- initial noise ----
+        std::vector<float> z((size_t)LAT_CH * lh * lw, 0.0f);
+        if (!opt.cfg.noise_file.empty()) {
+            FILE* f = fopen(opt.cfg.noise_file.c_str(), "rb");
+            if (!f) {
+                fprintf(stderr, "vosr: cannot open noise file '%s'\n", opt.cfg.noise_file.c_str());
+                return 1;
+            }
+            const size_t got = fread(z.data(), sizeof(float), z.size(), f);
+            fclose(f);
+            if (got != z.size()) {
+                fprintf(stderr, "vosr: noise file '%s' has %zu floats, expected %zu\n",
+                        opt.cfg.noise_file.c_str(), got, z.size());
+                return 1;
+            }
+        } else {
+            Rng rng((uint64_t)opt.cfg.seed * 0x9E3779B97F4A7C15ull + 0x1234567ull);
+            for (size_t i = 0; i < z.size(); ++i) z[i] = rng.gauss();
+        }
+        if (!dump("noise_z.bin", z.data(), z.size(), sizeof(float))) return 1;
+
+        // ---- diffusion steps ----
+        t_stage = now_ms();
+        const int steps = std::max(1, opt.cfg.infer_steps);
+        std::vector<float> u((size_t)LAT_CH * lh * lw, 0.0f);
+        for (int s = 0; s < steps; ++s) {
+            const float t_cur = 1.0f - (float)s / (float)steps;
+            const float t_next = 1.0f - (float)(s + 1) / (float)steps;
+            const double t_dit = now_ms();
+            run_dit_batched_step(dev, weights, latent.data(), z.data(), lh, lw, tiles, lt_size,
+                                 opt.cfg.batch_tiles, t_cur, z_ca.data(),
+                                 dit_i8 ? z_ca_q.data() : nullptr,
+                                 dit_i8 ? z_ca_scale.data() : nullptr, u.data());
+            const float dt = t_cur - t_next;
+            for (size_t i = 0; i < z.size(); ++i) z[i] -= dt * u[i];
+            if (steps > 1) {
+                fprintf(stderr, "vosr: step %d/%d t=%.4f dt=%.4f (%.1f ms)\n", s + 1, steps, t_cur,
+                        dt, now_ms() - t_dit);
+            }
+        }
+        t.dit_ms = now_ms() - t_stage;
+        if (!dump("dit_u_out.bin", u.data(), u.size(), sizeof(float)) ||
+            !dump("sr_latent.bin", z.data(), z.size(), sizeof(float))) {
+            return 1;
+        }
+
+        // ---- VAE decode ----
+        t_stage = now_ms();
+        const int Oh = lh * AE_FACTOR;
+        const int Ow = lw * AE_FACTOR;
+        std::vector<float> sr_rgb((size_t)3 * Oh * Ow, 0.0f);
+        run_vae_decode_tiled(dev, weights, z.data(), lh, lw, sr_rgb.data(), Oh, Ow,
+                             opt.cfg.vae_tile_size, opt.cfg.vae_tile_overlap);
+        t.vae_decode_ms = now_ms() - t_stage;
+        if (!dump("vae_dec_rgb.bin", sr_rgb.data(), sr_rgb.size(), sizeof(float))) return 1;
+
+        // ---- output pixels ----
+        t_stage = now_ms();
+        std::vector<uint8_t> rgba((size_t)Oh * Ow * 4, 255);
+        if (opt.cfg.wavelet_fix) {
+            static gpu::Buf s_target, s_wsrc, s_tmp_t, s_tmp_s, s_out, s_rgba;
+            gpu::Buf& g_target = ensure(s_target, sizeof(float) * (size_t)3 * Oh * Ow);
+            gpu::Buf& g_wsrc = ensure(s_wsrc, sizeof(float) * (size_t)3 * Oh * Ow);
+            gpu::Buf& g_tmp_t = ensure(s_tmp_t, sizeof(float) * (size_t)3 * Oh * Ow);
+            gpu::Buf& g_tmp_s = ensure(s_tmp_s, sizeof(float) * (size_t)3 * Oh * Ow);
+            gpu::Buf& g_out = ensure(s_out, sizeof(float) * (size_t)3 * Oh * Ow);
+            gpu::Buf& g_rgba = ensure(s_rgba, (size_t)Oh * Ow * 4);
+            if (!g_target.ok() || !g_wsrc.ok() || !g_tmp_t.ok() || !g_tmp_s.ok() ||
+                !g_out.ok() || !g_rgba.ok()) {
+                fprintf(stderr, "vosr: wavelet buffers allocation failed\n");
+                return 1;
+            }
+            // the reference quantises the SR image to 8 bit before the wavelet fix
+            float* tgt = g_target.as<float>();
+            for (int c = 0; c < 3; ++c) {
+                const float* s = sr_rgb.data() + (size_t)c * Oh * Ow;
+                float* d = tgt + (size_t)c * Oh * Ow;
+                for (size_t i = 0; i < (size_t)Oh * Ow; ++i) {
+                    float v = (s[i] + 1.0f) * 0.5f;
+                    v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    d[i] = std::round(v * 255.0f) / 255.0f;
+                }
+            }
+            KArgsWavelet wv{3, Oh, Ow, 0};
+            dev.begin();
+            if (Wt != Ow || Ht != Oh) {
+                run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, lq_gpu->p, g_wsrc.p);
+            } else {
+                memcpy(g_wsrc.p, lq_gpu->p, sizeof(float) * (size_t)3 * Oh * Ow);
+            }
+            dev.dispatch("kernel_wavelet_blur_h", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv, sizeof(wv),
+                         {g_target.p, g_wsrc.p, g_tmp_t.p, g_tmp_s.p});
+            dev.dispatch("kernel_wavelet_blur_v_combine", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv,
+                         sizeof(wv),
+                         {g_tmp_t.p, g_tmp_s.p, g_target.p, g_out.p, g_rgba.p});
+            dev.commit();
+            memcpy(rgba.data(), g_rgba.p, (size_t)Oh * Ow * 4);
+        } else {
+            for (size_t i = 0; i < (size_t)Oh * Ow; ++i) {
+                for (int c = 0; c < 3; ++c) {
+                    float v = (sr_rgb[(size_t)c * Oh * Ow + i] + 1.0f) * 0.5f;
+                    v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    rgba[i * 4 + (size_t)c] = (uint8_t)std::lround(v * 255.0f);
+                }
+            }
+        }
+        t.wavelet_ms = now_ms() - t_stage;
+
+        // ---- crop back to the unpadded extent when the input was padded up to the tile ----
+        const int keep_w = lw0 * AE_FACTOR;
+        const int keep_h = lh0 * AE_FACTOR;
+        int out_w = Ow, out_h = Oh;
+        std::vector<uint8_t> cropped;
+        const uint8_t* out_px = rgba.data();
+        if (keep_w != Ow || keep_h != Oh) {
+            out_w = std::min(keep_w, Ow);
+            out_h = std::min(keep_h, Oh);
+            cropped.assign((size_t)out_w * out_h * 4, 255);
+            for (int y = 0; y < out_h; ++y) {
+                memcpy(cropped.data() + (size_t)y * out_w * 4, rgba.data() + (size_t)y * Ow * 4,
+                       (size_t)out_w * 4);
+            }
+            out_px = cropped.data();
+        }
+
+        // ---- save ----
+        t_stage = now_ms();
+        if (!save_image_rgba(out_path, out_px, out_w, out_h)) return 1;
+        t.save_ms = now_ms() - t_stage;
+        fprintf(stderr, "vosr: wrote %s (%dx%d)\n", out_path.c_str(), out_w, out_h);
+        t.total_gpu_ms =
+            t.vae_encode_ms + t.dinov2_ms + t.dit_ms + t.vae_decode_ms + t.wavelet_ms;
+        t.total_wall_ms = now_ms() - t_pass;
+        if (nimg > 1) {
+            printf("image %zu/%zu timings (ms): resize %.1f vae_encode %.1f dinov2 %.1f dit %.1f "
+                   "vae_decode %.1f wavelet %.1f save %.1f | stage_total %.1f wall %.1f\n",
+                   idx + 1, nimg, t.resize_ms, t.vae_encode_ms, t.dinov2_ms, t.dit_ms,
+                   t.vae_decode_ms, t.wavelet_ms, t.save_ms, t.total_gpu_ms, t.total_wall_ms);
+            fflush(stdout);
+        }
+        acc.resize_ms += t.resize_ms;
+        acc.vae_encode_ms += t.vae_encode_ms;
+        acc.dinov2_ms += t.dinov2_ms;
+        acc.dit_ms += t.dit_ms;
+        acc.vae_decode_ms += t.vae_decode_ms;
+        acc.wavelet_ms += t.wavelet_ms;
+        acc.save_ms += t.save_ms;
+        return 0;
     };
 
-    // ---- VAE encode ----
-    double t_stage = now_ms();
-    std::vector<float> latent((size_t)LAT_CH * lh * lw, 0.0f);
-    run_vae_encode_tiled(dev, weights, lq.data(), Ht, Wt, latent.data(), lh, lw,
-                         opt.cfg.vae_tile_size, opt.cfg.vae_tile_overlap);
-    tm.vae_encode_ms = now_ms() - t_stage;
-    if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float)) ||
-        !dump("lq_rgb.bin", lq.data(), lq.size(), sizeof(float)) ||
-        !dump("lq_rgb01.bin", lq01.data(), lq01.size(), sizeof(float))) {
-        return 1;
-    }
-
-    // ---- DINOv2 + mlp_ca -> z_ca ----
-    t_stage = now_ms();
-    const bool dit_i8 = weights.has("dit.blocks.0.attn.qkv.weight") &&
-                        weights.get("dit.blocks.0.attn.qkv.weight").dtype == "I8";
-    const size_t zca_tile = (size_t)Z_CA_TOKENS * DIT_DIM;
-    std::vector<float> z_ca((size_t)ntiles * zca_tile, 0.0f);
-    std::vector<int8_t> z_ca_q;
-    std::vector<float> z_ca_scale;
-    if (dit_i8) {
-        z_ca_q.assign((size_t)ntiles * zca_tile, 0);
-        z_ca_scale.assign((size_t)ntiles * Z_CA_TOKENS, 0.0f);
-    }
-    run_dinov2_and_mlp_ca_batched(dev, weights, lq.data(), Ht, Wt, tiles, lt_size,
-                                  opt.cfg.batch_tiles, z_ca.data(),
-                                  dit_i8 ? z_ca_q.data() : nullptr,
-                                  dit_i8 ? z_ca_scale.data() : nullptr);
-    tm.dinov2_ms = now_ms() - t_stage;
-    if (!dump("dino_z_ca.bin", z_ca.data(), z_ca.size(), sizeof(float))) return 1;
-
-    // ---- initial noise ----
-    std::vector<float> z((size_t)LAT_CH * lh * lw, 0.0f);
-    if (!opt.cfg.noise_file.empty()) {
-        FILE* f = fopen(opt.cfg.noise_file.c_str(), "rb");
-        if (!f) {
-            fprintf(stderr, "vosr: cannot open noise file '%s'\n", opt.cfg.noise_file.c_str());
-            return 1;
-        }
-        const size_t got = fread(z.data(), sizeof(float), z.size(), f);
-        fclose(f);
-        if (got != z.size()) {
-            fprintf(stderr, "vosr: noise file '%s' has %zu floats, expected %zu\n",
-                    opt.cfg.noise_file.c_str(), got, z.size());
-            return 1;
-        }
-    } else {
-        Rng rng((uint64_t)opt.cfg.seed * 0x9E3779B97F4A7C15ull + 0x1234567ull);
-        for (size_t i = 0; i < z.size(); ++i) z[i] = rng.gauss();
-    }
-    if (!dump("noise_z.bin", z.data(), z.size(), sizeof(float))) return 1;
-
-    // ---- diffusion steps ----
-    t_stage = now_ms();
-    const int steps = std::max(1, opt.cfg.infer_steps);
-    std::vector<float> u((size_t)LAT_CH * lh * lw, 0.0f);
-    for (int s = 0; s < steps; ++s) {
-        const float t_cur = 1.0f - (float)s / (float)steps;
-        const float t_next = 1.0f - (float)(s + 1) / (float)steps;
-        const double t_dit = now_ms();
-        run_dit_batched_step(dev, weights, latent.data(), z.data(), lh, lw, tiles, lt_size,
-                             opt.cfg.batch_tiles, t_cur, z_ca.data(),
-                             dit_i8 ? z_ca_q.data() : nullptr,
-                             dit_i8 ? z_ca_scale.data() : nullptr, u.data());
-        const float dt = t_cur - t_next;
-        for (size_t i = 0; i < z.size(); ++i) z[i] -= dt * u[i];
-        if (steps > 1) {
-            fprintf(stderr, "vosr: step %d/%d t=%.4f dt=%.4f (%.1f ms)\n", s + 1, steps, t_cur, dt,
-                    now_ms() - t_dit);
+    const int n_passes = opt.warmup ? 2 : 1;
+    VosrTimings agg;
+    for (int pass = 0; pass < n_passes; ++pass) {
+        const double t_pass = now_ms();
+        VosrTimings acc;
+        int rc = 0;
+        for (size_t k = 0; k < nimg && rc == 0; ++k) rc = process_one(k, acc);
+        if (rc != 0) return rc;
+        acc.load_ms = load_ms;
+        acc.total_gpu_ms = acc.vae_encode_ms + acc.dinov2_ms + acc.dit_ms + acc.vae_decode_ms +
+                           acc.wavelet_ms;
+        acc.total_wall_ms = now_ms() - t_pass;
+        agg = acc;
+        if (opt.warmup && pass == 0) {
+            fprintf(stderr, "vosr: warmup pass gpu %.1f ms wall %.1f ms\n", acc.total_gpu_ms,
+                    acc.total_wall_ms);
         }
     }
-    tm.dit_ms = now_ms() - t_stage;
-    if (!dump("dit_u_out.bin", u.data(), u.size(), sizeof(float)) ||
-        !dump("sr_latent.bin", z.data(), z.size(), sizeof(float))) {
-        return 1;
-    }
-
-    // ---- VAE decode ----
-    t_stage = now_ms();
-    const int Oh = lh * AE_FACTOR;
-    const int Ow = lw * AE_FACTOR;
-    std::vector<float> sr_rgb((size_t)3 * Oh * Ow, 0.0f);
-    run_vae_decode_tiled(dev, weights, z.data(), lh, lw, sr_rgb.data(), Oh, Ow,
-                         opt.cfg.vae_tile_size, opt.cfg.vae_tile_overlap);
-    tm.vae_decode_ms = now_ms() - t_stage;
-    if (!dump("vae_dec_rgb.bin", sr_rgb.data(), sr_rgb.size(), sizeof(float))) return 1;
-
-    // ---- output pixels ----
-    t_stage = now_ms();
-    std::vector<uint8_t> rgba((size_t)Oh * Ow * 4, 255);
-    if (opt.cfg.wavelet_fix) {
-        gpu::Buf g_target = dev.alloc(sizeof(float) * (size_t)3 * Oh * Ow);
-        gpu::Buf g_src = dev.alloc(sizeof(float) * (size_t)3 * Oh * Ow);
-        gpu::Buf g_tmp_t = dev.alloc(sizeof(float) * (size_t)3 * Oh * Ow);
-        gpu::Buf g_tmp_s = dev.alloc(sizeof(float) * (size_t)3 * Oh * Ow);
-        gpu::Buf g_out = dev.alloc(sizeof(float) * (size_t)3 * Oh * Ow);
-        gpu::Buf g_rgba = dev.alloc((size_t)Oh * Ow * 4);
-        if (!g_target.ok() || !g_src.ok() || !g_tmp_t.ok() || !g_tmp_s.ok() || !g_out.ok() ||
-            !g_rgba.ok()) {
-            fprintf(stderr, "vosr: wavelet buffers allocation failed\n");
-            return 1;
-        }
-        // the reference quantises the SR image to 8 bit before the wavelet fix
-        float* tgt = g_target.as<float>();
-        for (int c = 0; c < 3; ++c) {
-            const float* s = sr_rgb.data() + (size_t)c * Oh * Ow;
-            float* d = tgt + (size_t)c * Oh * Ow;
-            for (size_t i = 0; i < (size_t)Oh * Ow; ++i) {
-                float v = (s[i] + 1.0f) * 0.5f;
-                v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-                d[i] = std::round(v * 255.0f) / 255.0f;
-            }
-        }
-        KArgsWavelet wv{3, Oh, Ow, 0};
-        dev.begin();
-        if (Wt != Ow || Ht != Oh) {
-            run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, g_lq01.p, g_src.p);
-        } else {
-            memcpy(g_src.p, g_lq01.p, sizeof(float) * (size_t)3 * Oh * Ow);
-        }
-        dev.dispatch("kernel_wavelet_blur_h", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv, sizeof(wv),
-                     {g_target.p, g_src.p, g_tmp_t.p, g_tmp_s.p});
-        dev.dispatch("kernel_wavelet_blur_v_combine", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv,
-                     sizeof(wv),
-                     {g_tmp_t.p, g_tmp_s.p, g_target.p, g_out.p, g_rgba.p});
-        dev.commit();
-        memcpy(rgba.data(), g_rgba.p, (size_t)Oh * Ow * 4);
-        for (gpu::Buf* b : {&g_target, &g_src, &g_tmp_t, &g_tmp_s, &g_out, &g_rgba}) {
-            dev.free_buf(*b);
-        }
-    } else {
-        for (size_t i = 0; i < (size_t)Oh * Ow; ++i) {
-            for (int c = 0; c < 3; ++c) {
-                float v = (sr_rgb[(size_t)c * Oh * Ow + i] + 1.0f) * 0.5f;
-                v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-                rgba[i * 4 + (size_t)c] = (uint8_t)std::lround(v * 255.0f);
-            }
-        }
-    }
-    tm.wavelet_ms = now_ms() - t_stage;
-
-    // ---- crop back to the unpadded extent when the input was padded up to the tile ----
-    const int keep_w = lw0 * AE_FACTOR;
-    const int keep_h = lh0 * AE_FACTOR;
-    int out_w = Ow, out_h = Oh;
-    std::vector<uint8_t> cropped;
-    const uint8_t* out_px = rgba.data();
-    if (keep_w != Ow || keep_h != Oh) {
-        out_w = std::min(keep_w, Ow);
-        out_h = std::min(keep_h, Oh);
-        cropped.assign((size_t)out_w * out_h * 4, 255);
-        for (int y = 0; y < out_h; ++y) {
-            memcpy(cropped.data() + (size_t)y * out_w * 4, rgba.data() + (size_t)y * Ow * 4,
-                   (size_t)out_w * 4);
-        }
-        out_px = cropped.data();
-    }
-
-    // ---- save ----
-    t_stage = now_ms();
-    if (!save_image_rgba(opt.output_path, out_px, out_w, out_h)) return 1;
-    tm.save_ms = now_ms() - t_stage;
-    dev.free_buf(g_lq01);
-    fprintf(stderr, "vosr: wrote %s (%dx%d)\n", opt.output_path.c_str(), out_w, out_h);
-
-    tm.total_gpu_ms = tm.vae_encode_ms + tm.dinov2_ms + tm.dit_ms + tm.vae_decode_ms + tm.wavelet_ms;
-    tm.total_wall_ms = now_ms() - t_start;
-    if (timings) *timings = tm;
+    if (timings) *timings = agg;
     return 0;
 }
 

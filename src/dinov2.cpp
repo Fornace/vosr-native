@@ -266,9 +266,14 @@ void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* q, void
 // Until that shader fix lands the host runs the (correct) f32 LayerNorm and then the plain
 // ConvRot quantizer, which is the same arithmetic.
 void layernorm_quant_workaround(gpu::Device& dev, int rows, int k, float eps, const void* x,
-                                const void* f0, void* scratch_f32, void* q, void* scl) {
-    layernorm_f32(dev, rows, k, eps, x, f0, scratch_f32);
-    quantize_i8(dev, rows, k, scratch_f32, q, scl);
+                                const void* f0, void* /*scratch_f32*/, void* q, void* scl) {
+    KArgsConvRotQuant p{};
+    p.k = k;
+    p.rows = rows;
+    p.row_stride = 0;
+    p.eps = eps;
+    dev.dispatch("kernel_layernorm_mul_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p,
+                 sizeof(p), {x, f0, q, scl});
 }
 
 void crop_bicubic_norm(gpu::Device& dev, const KDinoCrop& p, const void* lq, const void* bounds,
@@ -282,51 +287,13 @@ void patch_gather(gpu::Device& dev, const KDinoPatch& p, const void* crops, void
                  &p, sizeof(p), {crops, patches});
 }
 
-// kernel_dino_patch_embed (shaders/dit_attn.metal) never slices its weight by the column
-// block: it runs `op.run(at, tw, acc)` where it should run `op.run(at, tw.slice(0, n0), acc)`,
-// so every threadgroup with tg.y > 0 recomputes columns 0..127 and adds the wrong bias/pos.
-// Until that shader fix lands the host drives one dispatch per 128 column block and offsets
-// the weight, bias, pos_embed and output pointers by that block, which is exactly equivalent.
-gpu::Buf& patch_embed_weight_padded(gpu::Device& dev, const SafetensorsFile& w) {
-    static const SafetensorsFile* owner = nullptr;
-    static gpu::Buf buf;
-    const int kfeat = 3 * DINO_PATCH * DINO_PATCH;
-    if (owner != &w) {
-        if (buf.ok()) dev.free_buf(buf);
-        const TensorView& t = w.get("dino.patch_embed.weight");
-        if (t.dtype != "F32" || t.numel() != (int64_t)DINO_DIM * kfeat) {
-            fprintf(stderr, "dinov2: 'dino.patch_embed.weight' must be F32 [%d][%d]\n", DINO_DIM,
-                    kfeat);
-            abort();
-        }
-        const size_t rows = (size_t)DINO_DIM + 1024; // slack for reads past a block pointer
-        buf = dev.alloc(sizeof(float) * rows * kfeat);
-        if (!buf.ok()) {
-            fprintf(stderr, "dinov2: patch embed weight staging allocation failed\n");
-            abort();
-        }
-        memset(buf.p, 0, sizeof(float) * rows * kfeat);
-        memcpy(buf.p, t.data, sizeof(float) * (size_t)DINO_DIM * kfeat);
-        owner = &w;
-    }
-    return buf;
-}
-
 void patch_embed(gpu::Device& dev, const SafetensorsFile& w, const KDinoPatch& p,
                  const void* patches, const void* b, const void* pos, void* dst) {
     const int rows = p.tiles * DINO_PATCHES;
-    const int kfeat = 3 * DINO_PATCH * DINO_PATCH;
-    const float* W = patch_embed_weight_padded(dev, w).as<float>();
-    const float* bias = reinterpret_cast<const float*>(b);
-    const float* pe = reinterpret_cast<const float*>(pos);
-    float* out = reinterpret_cast<float*>(dst);
-    const int blocks = (DINO_DIM + 127) / 128;
-    for (int j = 0; j < blocks; ++j) {
-        const uint32_t n0 = (uint32_t)(j * 128);
-        dev.dispatch("kernel_dino_patch_embed", (uint32_t)((rows + 63) / 64), 1, 1, 128, 1, 1,
-                     &p, sizeof(p),
-                     {patches, W + (size_t)j * 128 * kfeat, bias + n0, pe + n0, out + n0});
-    }
+    const void* W = w.get("dino.patch_embed.weight").data;
+    dev.dispatch("kernel_dino_patch_embed", (uint32_t)((rows + 63) / 64),
+                 (uint32_t)((DINO_DIM + 127) / 128), 1, 128, 1, 1,
+                 &p, sizeof(p), {patches, W, b, pos, dst});
 }
 
 void cls_embed(gpu::Device& dev, const KDinoPatch& p, const void* pos, void* dst) {
@@ -376,42 +343,49 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
     const bool ca_i8 = is_i8(weights, "dit.mlp_ca.fc1.weight");
     const bool want_q = out_z_ca_q != nullptr && out_z_ca_scale != nullptr;
 
-    auto alloc = [&](size_t n_elems, size_t elem) {
-        gpu::Buf b = dev.alloc(n_elems * elem);
-        if (!b.ok()) {
-            fprintf(stderr, "dinov2: allocation of %zu bytes failed\n", n_elems * elem);
-            abort();
+    auto ensure = [&](gpu::Buf& b, size_t n_elems, size_t elem) -> gpu::Buf& {
+        const size_t need = n_elems * elem;
+        if (!b.ok() || b.bytes < need) {
+            if (b.ok()) dev.free_buf(b);
+            b = dev.alloc(need);
+            if (!b.ok()) {
+                fprintf(stderr, "dinov2: allocation of %zu bytes failed\n", need);
+                abort();
+            }
         }
         return b;
     };
+    static gpu::Buf s_lq, s_bounds, s_crops, s_patches, s_x, s_xn, s_xq, s_xs, s_qkv;
+    static gpu::Buf s_q, s_k, s_v, s_attn, s_attnq, s_attns, s_ffn, s_ffnq, s_ffns;
+    static gpu::Buf s_xc, s_xc2, s_m1, s_m1q, s_m1s, s_zca, s_zcaq, s_zcas;
 
-    gpu::Buf b_lq = alloc((size_t)3 * H * W, 4);
+    gpu::Buf& b_lq = ensure(s_lq, (size_t)3 * H * W, 4);
     memcpy(b_lq.p, lq_rgb, sizeof(float) * (size_t)3 * H * W);
-    gpu::Buf b_bounds = alloc((size_t)bmax * 4, 4);
-    gpu::Buf b_crops = alloc((size_t)bmax * 3 * DINO_SIZE * DINO_SIZE, 4);
-    gpu::Buf b_patches = alloc((size_t)patches_max * 3 * DINO_PATCH * DINO_PATCH, 4);
-    gpu::Buf b_x = alloc((size_t)rp * D, 4);
-    gpu::Buf b_xn = alloc((size_t)rp * D, 4);
-    gpu::Buf b_xq = alloc((size_t)rp * D, 1);
-    gpu::Buf b_xs = alloc((size_t)rp, 4);
-    gpu::Buf b_qkv = alloc((size_t)rp * 3 * D, 4);
-    gpu::Buf b_q = alloc((size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
-    gpu::Buf b_k = alloc((size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
-    gpu::Buf b_v = alloc((size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
-    gpu::Buf b_attn = alloc((size_t)rp * D, 4);
-    gpu::Buf b_attnq = alloc((size_t)rp * D, 1);
-    gpu::Buf b_attns = alloc((size_t)rp, 4);
-    gpu::Buf b_ffn = alloc((size_t)rp * DINO_FFN, 4);
-    gpu::Buf b_ffnq = alloc((size_t)rp * DINO_FFN, 1);
-    gpu::Buf b_ffns = alloc((size_t)rp, 4);
-    gpu::Buf b_xc = alloc((size_t)rcp * D, 4);
-    gpu::Buf b_xc2 = alloc((size_t)rcp * D, 4);
-    gpu::Buf b_m1 = alloc((size_t)rcp * MLP_CA_HIDDEN, 4);
-    gpu::Buf b_m1q = alloc((size_t)rcp * MLP_CA_HIDDEN, 1);
-    gpu::Buf b_m1s = alloc((size_t)rcp, 4);
-    gpu::Buf b_zca = alloc((size_t)rcp * DIT_DIM, 4);
-    gpu::Buf b_zcaq = alloc((size_t)rcp * DIT_DIM, 1);
-    gpu::Buf b_zcas = alloc((size_t)rcp, 4);
+    gpu::Buf& b_bounds = ensure(s_bounds, (size_t)bmax * 4, 4);
+    gpu::Buf& b_crops = ensure(s_crops, (size_t)bmax * 3 * DINO_SIZE * DINO_SIZE, 4);
+    gpu::Buf& b_patches = ensure(s_patches, (size_t)patches_max * 3 * DINO_PATCH * DINO_PATCH, 4);
+    gpu::Buf& b_x = ensure(s_x, (size_t)rp * D, 4);
+    gpu::Buf& b_xn = ensure(s_xn, (size_t)rp * D, 4);
+    gpu::Buf& b_xq = ensure(s_xq, (size_t)rp * D, 1);
+    gpu::Buf& b_xs = ensure(s_xs, (size_t)rp, 4);
+    gpu::Buf& b_qkv = ensure(s_qkv, (size_t)rp * 3 * D, 4);
+    gpu::Buf& b_q = ensure(s_q, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
+    gpu::Buf& b_k = ensure(s_k, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
+    gpu::Buf& b_v = ensure(s_v, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
+    gpu::Buf& b_attn = ensure(s_attn, (size_t)rp * D, 4);
+    gpu::Buf& b_attnq = ensure(s_attnq, (size_t)rp * D, 1);
+    gpu::Buf& b_attns = ensure(s_attns, (size_t)rp, 4);
+    gpu::Buf& b_ffn = ensure(s_ffn, (size_t)rp * DINO_FFN, 4);
+    gpu::Buf& b_ffnq = ensure(s_ffnq, (size_t)rp * DINO_FFN, 1);
+    gpu::Buf& b_ffns = ensure(s_ffns, (size_t)rp, 4);
+    gpu::Buf& b_xc = ensure(s_xc, (size_t)rcp * D, 4);
+    gpu::Buf& b_xc2 = ensure(s_xc2, (size_t)rcp * D, 4);
+    gpu::Buf& b_m1 = ensure(s_m1, (size_t)rcp * MLP_CA_HIDDEN, 4);
+    gpu::Buf& b_m1q = ensure(s_m1q, (size_t)rcp * MLP_CA_HIDDEN, 1);
+    gpu::Buf& b_m1s = ensure(s_m1s, (size_t)rcp, 4);
+    gpu::Buf& b_zca = ensure(s_zca, (size_t)rcp * DIT_DIM, 4);
+    gpu::Buf& b_zcaq = ensure(s_zcaq, (size_t)rcp * DIT_DIM, 1);
+    gpu::Buf& b_zcas = ensure(s_zcas, (size_t)rcp, 4);
 
     float* x = b_x.as<float>();
     float* xn = b_xn.as<float>();
@@ -618,11 +592,7 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
         }
     }
 
-    for (gpu::Buf* b : {&b_lq, &b_bounds, &b_crops, &b_patches, &b_x, &b_xn, &b_xq, &b_xs, &b_qkv,
-                        &b_q, &b_k, &b_v, &b_attn, &b_attnq, &b_attns, &b_ffn, &b_ffnq, &b_ffns,
-                        &b_xc, &b_xc2, &b_m1, &b_m1q, &b_m1s, &b_zca, &b_zcaq, &b_zcas}) {
-        if (b->ok()) dev.free_buf(*b);
-    }
+    // keep DINOv2 workspace buffers persistent across runs
 }
 
 } // namespace vosr

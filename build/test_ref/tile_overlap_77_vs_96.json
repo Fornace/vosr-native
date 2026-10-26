@@ -1,0 +1,65 @@
+{
+ "schema": "vosr-native-tile-overlap/1",
+ "generated_at": "2026-10-26T18:37:00",
+ "what": "5056x3392 product photo, one warm multi-image invocation per setting, identical weights (W8A8), seed 42, wavelet fix, infer_steps 1. Only the tile overlap differs, so every pixel difference comes from the tiling geometry.",
+ "binary": "build/vosr-native sha256 from build/test_ref/benchmark_report.json provenance",
+ "geometry": {
+  "input_wh": [5056, 3392],
+  "latent_wh": [632, 424],
+  "tile_latent_px": 64,
+  "96_tiles": {"pixel_tile": 512, "pixel_overlap": 64, "latent_overlap": 8, "grid_hw": [8, 12], "tiles": 96,
+               "cmd": "--tile-overlap 64 --vae-tile-overlap 64 (defaults)"},
+  "77_tiles": {"pixel_tile": 512, "pixel_overlap": 32, "latent_overlap": 4, "grid_hw": [7, 11], "tiles": 77,
+               "cmd": "--tile-overlap 32 --vae-tile-overlap 32"}
+ },
+ "speed": {
+  "note": "warm pass of the same process, seconds of pass wall time. Host stages of the 77 tile run overlapped heavy external load on the machine (resize 1830/1478 ms against 126/145 ms at 96 tiles), so only the DiT and VAE decode stages are comparable.",
+  "t96": {
+   "source": "build/test_ref/benchmark_report.json warm_pass_s min",
+   "top-label-upright": {"pass_s": 23.9843, "dit_ms": 9667.7, "vae_decode_ms": 6784.7, "vae_encode_ms": 4240.8},
+   "top-clean-upright": {"pass_s": 31.0784, "dit_ms": 10075.4, "vae_decode_ms": 7085.1, "vae_encode_ms": 4490.8}
+  },
+  "t77": {
+   "source": "warm pass of ./build/vosr-native ... --tile-overlap 32 --vae-tile-overlap 32 --warmup",
+   "top-label-upright": {"pass_s": 26.0776, "dit_ms": 8372.5, "vae_decode_ms": 6320.5, "vae_encode_ms": 4488.3, "resize_ms": 1830.7, "save_ms": 1102.3},
+   "top-clean-upright": {"pass_s": 24.1569, "dit_ms": 8521.5, "vae_decode_ms": 6146.8, "vae_encode_ms": 3875.2, "resize_ms": 1477.9, "save_ms": 992.6}
+  }
+ },
+ "quality_77_vs_96": {
+  "metric_definitions": {
+   "psnr_db": "10*log10(1/MSE), RGB in [0,1], peak 1.0",
+   "ssim": "per-channel SSIM averaged, 11x11 Gaussian sigma 1.5, C1=0.01^2, C2=0.03^2",
+   "delta_e2000": "CIEDE2000 (Sharma 2005) on sRGB->D65 CIELAB, kL=kC=kH=1, mean/max per pixel"
+  },
+  "top-label-upright": {
+   "psnr_db": 46.3520281274645,
+   "ssim": 0.9930885488187148,
+   "delta_e2000_mean": 0.3890750230096685,
+   "delta_e2000_max": 32.27910419195576,
+   "max_abs": 0.7019607946276665,
+   "max_abs_u8": 179,
+   "pixels_differ_pct": 67.814994467623,
+   "pixels_differ_gt8_u8": 95809,
+   "pixels_differ_gt32_u8": 1281
+  },
+  "top-clean-upright": {
+   "psnr_db": 48.455186696566855,
+   "ssim": 0.9944447048813837,
+   "delta_e2000_mean": 0.3226747506520245,
+   "delta_e2000_max": 18.40388276116289,
+   "max_abs": 0.21960784494876862,
+   "max_abs_u8": 56,
+   "pixels_differ_pct": 63.669676743118586,
+   "pixels_differ_gt8_u8": 37365,
+   "pixels_differ_gt32_u8": 61
+  }
+ },
+ "outputs": {
+  "t96": "~/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-*-upright.png",
+  "t77": "~/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/tile-77/top-*-upright.png",
+  "sha256": {
+   "t96_top-label-upright": "7ac0c4b861362528e2aea5699a74f7b8cf164bf6263ae181b1665ae0ca3f17e1",
+   "t96_top-clean-upright": "e056c7ef3cbdd3be9ce905a212b86fdacda51478a9d9f7c279441938e1b43f10"
+  }
+ }
+}

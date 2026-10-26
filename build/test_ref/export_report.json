@@ -1,0 +1,174 @@
+{
+  "h256": {
+    "orthonormal": true,
+    "symmetric": true,
+    "dim": 256
+  },
+  "vae": {
+    "latents_mean": [
+      -0.7571,
+      -0.7089,
+      -0.9113,
+      0.1075,
+      -0.1745,
+      0.9653,
+      -0.1517,
+      1.5508,
+      0.4134,
+      -0.0715,
+      0.5517,
+      -0.3632,
+      -0.1922,
+      -0.9497,
+      0.2503,
+      -0.2921
+    ],
+    "latents_std": [
+      2.8184,
+      1.4541,
+      2.3275,
+      2.6558,
+      1.2196,
+      1.7708,
+      2.6052,
+      2.0743,
+      3.2687,
+      2.1526,
+      2.8652,
+      1.5579,
+      1.6382,
+      1.1253,
+      2.8251,
+      1.916
+    ],
+    "folded": [
+      "encoder.conv_out<-quant_conv[:16]+(z-mean)/std",
+      "post_quant_conv<-(z*std+mean)"
+    ],
+    "dropped": [
+      "quant_conv (fully consumed by the encoder fold)",
+      "pos_embed/head/norm of DINOv2 (unused: layer_dinov2b_list=[17])"
+    ],
+    "skipped_unexpected": [],
+    "verify": {
+      "encoder_fold": {
+        "max_abs": 6.198883056640625e-06,
+        "rel_l2": 1.2081616205250612e-06
+      },
+      "decoder_fold": {
+        "max_abs": 3.993511199951172e-06,
+        "rel_l2": 5.863089995727933e-07
+      }
+    },
+    "dtypes": {
+      "torch.float16": 66,
+      "torch.float32": 118
+    },
+    "seconds": 6.7
+  },
+  "dino": {
+    "meta": {
+      "blocks_kept": [
+        0,
+        17
+      ],
+      "blocks_dropped": [
+        18,
+        23
+      ],
+      "norm_dropped": true
+    },
+    "verify_fold": {
+      "max_abs": 0.000118255615234375,
+      "rel_l2": 6.886602932354435e-06
+    },
+    "real_layer17_absmax": 86.738037109375,
+    "n_tensors_f16": 183,
+    "n_tensors_w8a8": 255,
+    "seconds": 12.5
+  },
+  "dit": {
+    "missing_keys": [],
+    "unexpected_keys": [],
+    "verify_fold": {
+      "max_abs": 4.017353057861328e-05,
+      "rel_l2": 1.2540552916107117e-06,
+      "ref_absmax": 4.439014911651611
+    },
+    "n_tensors_w8a8": 1248,
+    "n_tensors_f16": 994,
+    "seconds_quantize": 0.9,
+    "seconds_f16": 0.2,
+    "seconds": 24.4
+  },
+  "w8a8": {
+    "file": {
+      "header_bytes": 180216,
+      "data_bytes": 1792311820,
+      "file_bytes": 1792492044,
+      "n_tensors": 1687,
+      "sha256": "cfb8aa9791d830dc94da96b62ffd4634430fb0021f74811020e6cef23cb3a6fb",
+      "path": "/Users/ffrappo/Models/vosr2-w8a8/vosr2_w8a8_convrot.safetensors",
+      "data_section_start": 180224
+    },
+    "bytes_per_dtype": {
+      "F16": 89019008,
+      "I8": 1597243392,
+      "F32": 106045452
+    }
+  },
+  "fp16": {
+    "file": {
+      "header_bytes": 147448,
+      "data_bytes": 3385696780,
+      "file_bytes": 3385844236,
+      "n_tensors": 1361,
+      "sha256": "0df8f4008afe731d2dcc4417a100c2176b268529b02e6165b5297d441881695d",
+      "path": "/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors",
+      "data_section_start": 147456
+    },
+    "bytes_per_dtype": {
+      "F16": 3283505792,
+      "I8": 0,
+      "F32": 102187020
+    }
+  },
+  "readback": {
+    "w8a8": {
+      "n_tensors": 1687,
+      "data_section_start": 180224,
+      "data_section_start_page_aligned": true,
+      "max_offset_misalign": 0,
+      "pad_gaps": 29,
+      "pad_bytes": 3968,
+      "metadata": {
+        "format": "vosr2",
+        "variant": "w8a8",
+        "convrot": "h256",
+        "conv_3x3_layout": "tap_major_9_oc_ic",
+        "page_align_bytes": "16384",
+        "tensor_align_bytes": "256"
+      },
+      "file_bytes": 1792492044
+    },
+    "fp16": {
+      "n_tensors": 1361,
+      "data_section_start": 147456,
+      "data_section_start_page_aligned": true,
+      "max_offset_misalign": 0,
+      "pad_gaps": 29,
+      "pad_bytes": 3968,
+      "metadata": {
+        "format": "vosr2",
+        "variant": "fp16",
+        "convrot": "none",
+        "conv_3x3_layout": "tap_major_9_oc_ic",
+        "page_align_bytes": "16384",
+        "tensor_align_bytes": "256"
+      },
+      "file_bytes": 3385844236
+    }
+  },
+  "tensor_index": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/tensor_index.txt",
+  "total_seconds": 48.0
+}

@@ -22,9 +22,9 @@ Everything below is what the host code dispatches or reads today, verified again
 
 | host file | kernels |
 | --- | --- |
-| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_rmsnorm_silu_f32`, `kernel_vae_conv2d_tensor_3x3_96x64`, `kernel_vae_conv2d_tensor_3x3_128x64`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_1x1_64x64`, `kernel_vae_conv2d_1x1_small`, `kernel_vae_upsample2x_pad_f16`, `kernel_vae_mid_attn`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
+| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_rmsnorm_silu_f32`, `kernel_vae_pad_poly2_f16`, `kernel_vae_conv2d_tensor_3x3_96x64`, `kernel_vae_conv2d_tensor_3x3_128x64`, `kernel_vae_conv2d_tensor_3x3_16x64`, `kernel_vae_conv2d_tensor_3x3_96x64_k16`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_1x1_64x64`, `kernel_vae_conv2d_1x1_small`, `kernel_vae_upsample2x_pad_f16`, `kernel_vae_mid_attn`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize`, `kernel_crop_2d_f32` |
 | `src/dinov2.cpp` | `kernel_dino_crop_bicubic_norm`, `kernel_dino_patch_gather`, `kernel_dino_patch_embed`, `kernel_dino_cls_embed`, `kernel_strip_cls_token`, `kernel_layernorm_mul_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_gelu_quantize_i8_convrot`, `kernel_gelu_f32`, `kernel_vosr_qkv_prep_f16`, `kernel_flash_attn_nax_d64` |
-| `src/dit.cpp` | `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`, `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`, `kernel_swiglu_quantize_i8_convrot`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16`, `kernel_flash_attn_nax_d64`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
+| `src/dit.cpp` | `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`, `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`, `kernel_swiglu_quantize_i8_convrot`, `kernel_swiglu_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16`, `kernel_flash_attn_nax_d64`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
 | `src/pipeline.mm` | `kernel_bicubic_resize_rgb`, `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` |
 
 The exact parameter and buffer lists are in the header comment of each dispatcher's file.
@@ -34,16 +34,17 @@ The exact parameter and buffer lists are in the header comment of each dispatche
 | kernel | grid | threads |
 | --- | --- | --- |
 | `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128` | `(ceil(n/128), ceil(rows/64), 1)` | `(128,1,1)` |
-| `kernel_vae_conv2d_tensor_3x3_96x64` / `_128x64` | `(ceil(OW/64)*OH, ceil(OC/TM), 1)`, TM = 96 / 128 | `(128,1,1)` |
-| `kernel_vae_conv2d_small_oc` | `(OH, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_conv2d_tensor_3x3_96x64` / `_96x64_k16` / `_128x64` / `_16x64` | `(ceil(OW/64)*OH, ceil(OC/TM), 1)`, TM = 96 / 96 / 128 / 16 | `(128,1,1)` |
+| `kernel_vae_conv2d_small_oc` | `(ceil(OW/256), OH, OC)` | `(256,1,1)` |
 | `kernel_vae_conv2d_1x1_64x64` | `(ceil(N/64), ceil(OC/64), 1)` | `(128,1,1)` |
 | `kernel_vae_conv2d_1x1_small` | `(ceil(N/256), 1, 1)` | `(256,1,1)` |
-| `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_pad_f16` | `(PH, 1, 1)` | `(256,1,1)` |
-| `kernel_vae_rmsnorm_silu_f32` | `(H, 1, 1)` | `(256,1,1)` |
-| `kernel_vae_upsample2x_pad_f16` | `(2H+2, 1, 1)` | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_pad_f16` | `(ceil(PW/8), PH, 1)` | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_f32` | `(ceil(W/8), H, 1)` | `(256,1,1)` |
+| `kernel_vae_pad_f16`, `kernel_vae_pad_poly2_f16` | `(PH or OH+1, C, 1)` | `(256,1,1)` |
+| `kernel_vae_upsample2x_pad_f16` | `(2H+2, C, 1)` | `(256,1,1)` |
 | `kernel_vae_mid_attn` | `(ceil(N/32), 1, 1)` | `(128,1,1)` |
 | `kernel_gaussian_weights_2d` | `(th, 1, 1)` | `(256,1,1)` |
-| `kernel_tile_accumulate` | `(C, th, 1)` | `(128,1,1)` |
+| `kernel_tile_accumulate`, `kernel_crop_2d_f32` | `(C, th, 1)` | `(128,1,1)` |
 | `kernel_tile_normalize` | `(C, 1, 1)` | `(256,1,1)` |
 | `kernel_layernorm_*`, `kernel_rms_mul_add_*`, `kernel_quantize_i8_convrot`, `kernel_swiglu_quantize_i8_convrot`, `kernel_gelu_*` | `(rows, 1, 1)` | `(256,1,1)` |
 | `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16` | `(tokens, ceil(heads/4), batch)` | `(128,1,1)` |
@@ -59,39 +60,53 @@ The exact parameter and buffer lists are in the header comment of each dispatche
 
 ## Host-side constraints that come from the kernels
 
-- **VAE 3x3 convs** use the tensor instantiations only when `stride == 1`, `IC % 32 == 0` and
-  `OC` is a multiple of the TM tile (`96` or `128`): the kernel views the padded input with an
-  innermost stride equal to `p.stride`, and the tensor units need contiguous rows; and it clamps
-  rather than masks out-of-range output channels, so a partial channel tile would write garbage.
-  Everything else (the `IC = 3` encoder input, the `OC = 3` decoder output, the stride-2
-  downsamplers) uses `kernel_vae_conv2d_small_oc` with an F32 `[OC][IC][KH*KW]` weight copy.
-- **VAE 1x1 convs** use `kernel_vae_conv2d_1x1_64x64` when `OC % 64 == 0` (that kernel reads F32
-  `[OC][IC]`), otherwise `kernel_vae_conv2d_1x1_small`.
-- The 3x3 tensor kernels read the packed tap-major F16 weight directly; no repack pass is needed.
+- **VAE convs read the packed F16 weights straight out of the mmap.** There is no host-side
+  staging or dtype conversion: `kernel_vae_conv2d_tensor_3x3_*` and `kernel_vae_conv2d_small_oc`
+  read the tap-major `F16 [KH*KW][OC][IC]` array, `kernel_vae_conv2d_1x1_64x64` and
+  `kernel_vae_conv2d_1x1_small` read `F16 [OC][IC]`.
+- **VAE 3x3 convs** use the tensor instantiations when `IC % 32 == 0` or (`IC == 16` and
+  `OC % 96 == 0`) and `OC` is a multiple of the TM tile (`96`, `128`, or `16` for the `OC = 16`
+  encoder output): the kernel clamps rather than masks out-of-range output channels, so a partial
+  channel tile would write garbage. Stride 1 reads the zero-padded `[IC][PH][PW]` plane directly;
+  stride 2 reads the polyphase `[4][IC][OH+1][OW+1]` plane that `kernel_vae_pad_poly2_f16`
+  writes (each tap then lands on one contiguous phase). Everything else (the `IC = 3` encoder
+  input, the `OC = 3` decoder output) uses `kernel_vae_conv2d_small_oc`.
+- **VAE 1x1 convs** use `kernel_vae_conv2d_1x1_64x64` when `OC % 64 == 0`, otherwise
+  `kernel_vae_conv2d_1x1_small`.
+- **VAE tiling** uploads the whole padded image (`[3][Hp][Wp]`) and the whole latent
+  (`[16][lh][lw]`) once and dispatches `kernel_crop_2d_f32` per tile, so no tile data crosses the
+  host/GPU boundary; up to 8 tiles share one `dev.begin()` / `dev.commit()` pair (the dispatches
+  in an encoder are serial and each is preceded by a buffer barrier). A host copy cannot be
+  batched that way: it would overwrite the tile input of an uncommitted command buffer.
 - The 2x upsample kernel emits `[C][2H+2][2W+2]` with a 1 px zero border, so the following conv
   declares pads `(1,1,1,1)` with `IH/IW = 2H/2W` to match `PH/PW`.
+- **DiT weight dtype selects the path**: `dit.blocks.0.attn.qkv.weight` `I8` = W8A8 ConvRot
+  (`kernel_rms_mul_add_quantize_i8_convrot` + `kernel_mul_mm_i8_convrot_64x128` +
+  `kernel_swiglu_quantize_i8_convrot`, per-row activation scales), `F16` =
+  `kernel_rms_mul_add_f32` + `kernel_mul_mm_f16_64x128` + `kernel_swiglu_f32` (f32 activations,
+  no quantization, no weight scales). Anything else aborts.
 - The DiT shaders implement the 64 latent pixel training tile only (`Sq = Sk = 1024`); the
   cross-attention kernel indexes its q and kv rows with a single token count. `src/pipeline.mm`
   therefore fixes the DiT tile at 64 latent px and pads smaller inputs up to it (warning + crop
   of the final image back to the unpadded extent).
 - `--noise-file` is required for bit-exact noise parity: the host RNG is splitmix64 + Box-Muller,
   not torch's Philox stream.
+- One process holds one weight file: `-i/-o` repeat to run several images through the same warm
+  model and GPU workspace.
 
-## Two shader bugs the host works around (both still present)
+## Shader bugs that used to need host workarounds (both fixed in the shaders)
 
-1. `kernel_layernorm_mul_quantize_i8_convrot` (`shaders/convrot_gemm.metal`) accumulates the
-   variance with `s2 += (v[j] - mean)^2` **outside** its `if (active)` guard, so every inactive
-   thread adds `16 * mean^2`. With `k = 1024` and 96 of 256 threads active the resulting `rstd`
-   is far too small (measured scale ratio 0.76 .. 0.96 against the exact value). The host runs
-   `kernel_layernorm_mul_f32` and then `kernel_quantize_i8_convrot` instead
-   (`layernorm_quant_workaround` in `src/dinov2.cpp`).
-2. `kernel_dino_patch_embed` (`shaders/dit_attn.metal`) runs `op.run(at, tw, acc)` without
-   slicing `tw` by the column block, so every threadgroup with `tg.y > 0` recomputes columns
-   0..127 while adding the bias/pos of its own block. The host drives one dispatch per 128 column
-   block and offsets the weight/bias/pos/dst pointers by that block
-   (`patch_embed_weight_padded` / `patch_embed` in `src/dinov2.cpp`).
+1. `kernel_layernorm_mul_quantize_i8_convrot` (`shaders/convrot_gemm.metal`) used to accumulate
+   the variance with `s2 += (v[j] - mean)^2` **outside** its `if (active)` guard, so every
+   inactive thread added `16 * mean^2` and `rstd` came out far too small at `k = 1024`. The `s2`
+   loop is now inside the guard, so `src/dinov2.cpp` dispatches the fused kernel directly.
+2. `kernel_dino_patch_embed` (`shaders/dit_attn.metal`) used to run `op.run(at, tw, acc)` without
+   slicing `tw` by the column block, so every threadgroup with `tg.y > 0` recomputed columns
+   0..127. The kernel now slices its own column block, so one dispatch covers all of
+   `ceil(1024/128) = 8` blocks with base pointers.
 
-Both workarounds are exact and can be removed once the shaders slice/guard correctly.
+Both were verified through the DINOv2 parity tap (`dino_z_ca.bin`), which is 1.86e-2 with W8A8
+and 4.95e-4 with FP16.
 
 ## Packed weight contract
 
@@ -131,37 +146,104 @@ the host reads. W8A8 tensors are `I8` with a per-output-channel F32 scale named
   block-17 output, so `venc.norm` is never applied (verified against the reference taps)
 - `dino.blocks.0.attn.qkv.weight` dtype selects the mode: `I8` = W8A8 ConvRot, `F16` = FP16
 
-### DiT (prefix `dit.`, W8A8 required)
+### DiT (prefix `dit.`)
 
 - `dit.x_embedder.weight` F32 `[1536][128]`, `.bias`; `dit.final_layer.linear.weight` F32
   `[64][1536]`, `.bias`; `dit.feat_rope.cos`, `.sin` F32 `[1024][64]`
 - `dit.layer_norm.weight` F32 (bias folded into `dit.mlp_ca.fc1.bias`, eps 1e-5);
-  `dit.mlp_ca.fc{1,2}.weight` I8 + `_scale`, `.bias`
+  `dit.mlp_ca.fc{1,2}.weight` I8/F16 (+ `_scale` only for I8), `.bias`
 - per block: `attn.qkv`, `attn.proj`, `cross_attn.q_linear`, `cross_attn.kv_linear` (k rows then
-  v rows), `cross_attn.proj`, `mlp.w12`, `mlp.w3` (I8 + `_scale`) with their `.bias`; `attn.q_norm`
-  / `attn.k_norm` / `cross_attn.q_norm` / `cross_attn.k_norm` F32 `[64]`; `t1_f0_msa`, `t1_f1_msa`,
-  `t1_gate_msa`, `t1_f0_mlp`, `t1_f1_mlp`, `t1_gate_mlp` F32 `[1536]`; multi-step extra
-  `scale_shift_table`, `norm1.weight`, `norm2.weight`
+  v rows), `cross_attn.proj`, `mlp.w12`, `mlp.w3` (I8 + `_scale`, or F16) with their `.bias`;
+  `attn.q_norm` / `attn.k_norm` / `cross_attn.q_norm` / `cross_attn.k_norm` F32 `[64]`; `t1_f0_msa`,
+  `t1_f1_msa`, `t1_gate_msa`, `t1_f0_mlp`, `t1_f1_mlp`, `t1_gate_mlp` F32 `[1536]`; multi-step
+  extra `scale_shift_table`, `norm1.weight`, `norm2.weight`
 - `dit.final_layer.t1_f0`, `t1_f1` F32 `[1536]`; multi-step extra `t_embedder.mlp.{0,2}`,
   `t_block.1`, `adaLN_modulation.1`, `norm_final.weight`
 - `t1_*` = the fused modulation at `t = 1.0`: `f0 = norm_weight * (1 + scale)`, `f1 = shift`,
   `gate` as-is. If they are missing the host builds the same values from `t_embedder` /
   `t_block` / `scale_shift_table` / `adaLN_modulation`.
+- weight dtype selects the mode exactly like DINOv2: `I8` = W8A8 ConvRot, `F16` = FP16.
 
-## Measured parity and speed (M5 Max, `build/test_ref` taps, 512x512 single tile)
+## Measured parity (M5 Max, `build/test_ref` taps, 512x512 single tile, reference noise)
+
+`vosr2_w8a8_convrot.safetensors`:
 
 | tap | rel-L2 | note |
 | --- | --- | --- |
-| `vae_enc_latent.bin` | 1.78e-2 | F16 conv activations (shader design) |
+| `vae_enc_latent.bin` | 8.77e-4 | F16 conv activations, tensor-unit 3x3 incl. stride 2 |
 | `dino_z_ca.bin` | 1.86e-2 | W8A8 ConvRot |
-| `dit_u_out.bin` | 2.84e-3 | W8A8 ConvRot |
-| `sr_latent.bin` | 6.2e-3 | |
-| `vae_dec_rgb.bin` | 3.38e-2 | F16 conv activations; output Pearson r = 0.9985 vs reference |
+| `dit_u_out.bin` | 3.12e-3 | W8A8 ConvRot |
+| `sr_latent.bin` | 5.88e-3 | |
+| `vae_dec_rgb.bin` | 9.55e-3 | |
+
+`vosr2_fp16.safetensors`:
+
+| tap | rel-L2 | note |
+| --- | --- | --- |
+| `vae_enc_latent.bin` | 8.77e-4 | VAE is F16 in both files |
+| `dino_z_ca.bin` | 4.95e-4 | FP16 GEMM, f32 activations |
+| `dit_u_out.bin` | 3.37e-4 | FP16 GEMM, f32 activations |
+| `sr_latent.bin` | 6.35e-4 | |
+| `vae_dec_rgb.bin` | 8.19e-4 | |
 
 Set `VOSR_DUMP_DIR=<dir>` to also write the intermediate taps used above
 (`dino_input_448.bin`, `dino_layer17.bin`, `dit_x_embed.bin`, block-0 taps, ...).
 
-Stage times for a 512x512 single tile run: VAE encode 260 ms, DINOv2 + mlp_ca 32 ms, DiT 80 ms,
-VAE decode 50 ms, wavelet 1.3 ms (423 ms of GPU stages, 0.5 s wall). 1280x1280 (9 tiles) 2.0 s.
-512 -> 2048 (4x, 25 tiles) 18.8 s; the remaining cost is dominated by the three stride-2
-downsample convs, which have no tensor-unit path yet, and by the 1536 px VAE tile.
+Tiled VAE (GPU crop, 8 tiles per command buffer) against the reference
+`tiled_vae.tiled_decode_latent` on the same 160x160 latent, tile 512 px / overlap 64:
+rel-L2 7.16e-3, i.e. the same accuracy as the untiled path. Tiled and untiled decoding differ
+by 2.7e-1 in the reference too (each tile runs its own mid-block attention), so that gap is a
+property of the reference tiling, not of this engine. Tiled encode/decode with the GPU crop is
+bit-identical to the old host-copy path at one tile per command buffer.
+
+## Measured speed (M5 Max)
+
+Stage times for a 512x512 single tile run (W8A8): VAE encode 63 ms, DINOv2 + mlp_ca 31 ms, DiT
+77 ms, VAE decode 49 ms, wavelet 2 ms (221 ms of GPU stages, 249 ms wall including the image
+load with the weights already paged in). Several images in one invocation keep the weights and
+GPU workspace warm: 512x512 FP16 runs land at 400-510 ms of wall time per image after the first.
+
+## DiT GEMM tiling choice (measured, `kernel_mul_mm_i8_convrot_64x128` vs `_128x128`)
+
+Real W8A8 weights, real activation sizes, min of 12 runs on the M5 Max:
+
+| shape (k x n) | rows 1024 | rows 2048 | rows 4096 | rows 8192 |
+| --- | --- | --- | --- | --- |
+| 1536 x 4608 (attn.qkv) | 0.188 / 0.261 | 0.324 / 0.448 | 0.653 / 0.918 | 2.098 / 2.817 |
+| 1536 x 1536 (attn.proj) | 0.095 / 0.127 | 0.134 / 0.177 | 0.249 / 0.344 | 0.700 / 0.968 |
+| 1536 x 3072 (ca.kv) | 0.126 / 0.171 | 0.251 / 0.298 | 0.542 / 0.728 | 1.496 / 1.943 |
+| 1536 x 8192 (mlp.w12) | 0.290 / 0.388 | 0.615 / 0.820 | 1.625 / 2.034 | 4.319 / 5.890 |
+| 4096 x 1536 (mlp.w3) | 0.168 / 0.196 | 0.301 / 0.340 | 0.739 / 0.869 | 2.300 / 2.595 |
+
+(ms, 64x128 / 128x128.) The 128-row instantiation is 15-40% slower at every shape and row
+count on this GPU, including `rows >= 2048`, so the DiT keeps `kernel_mul_mm_i8_convrot_64x128`
+(`kernel_mul_mm_f16_64x128` for FP16 weights).
+
+## Reproduce the 512x512 parity table
+
+`build/test_ref/lq_input_512.png` is the 512x512 input the reference taps were produced from
+(the pipeline's own `lq_rgb.bin` tap of that run is bit-identical to `build/test_ref/lq_rgb.bin`).
+
+```
+./build.sh
+./build/vosr-native -c ~/Models/vosr2-w8a8/vosr2_w8a8_convrot.safetensors \
+  -i build/test_ref/lq_input_512.png -o /tmp/w8a8.png \
+  --noise-file build/test_ref/noise_z.bin --dump-dir /tmp/dump-w8a8
+./build/vosr-native -c ~/Models/vosr2-fp16/vosr2_fp16.safetensors \
+  -i build/test_ref/lq_input_512.png -o /tmp/fp16.png \
+  --noise-file build/test_ref/noise_z.bin --dump-dir /tmp/dump-fp16
+```
+
+Then compare `vae_enc_latent.bin`, `dino_z_ca.bin`, `dit_u_out.bin`, `sr_latent.bin` and
+`vae_dec_rgb.bin` in each dump directory against the same-named files in `build/test_ref`
+(each tap is raw little-endian float32, same shape; rel-L2 over the whole tensor).
+
+Several images in one invocation, warm weights, one output each:
+
+```
+./build/vosr-native -c ~/Models/vosr2-fp16/vosr2_fp16.safetensors \
+  -i in_a.png -o out_a.png -i in_b.png -o out_b.png
+```
+
+The per-image stage timings go to stdout (`image 1/2 ...`), the aggregate to stderr and the
+final `timings (ms): ...` line to stdout.

@@ -38,13 +38,20 @@
 //   grid (ceil(rows/64), 1, 1) threads (128, 1, 1)
 // kernel_rms_mul_add_quantize_i8_convrot   params KArgsConvRotQuant (row_stride 0)
 //   [1] x f32 [rows][k] [2] f0 [k] [3] f1 [k] [4] q int8 [5] scale [rows]   grid (rows,1,1)/256
-// kernel_rms_mul_add_f32                   same, [4] dst f32                  grid (rows,1,1)/256
+// kernel_rms_mul_add_f32                   same, [4] dst f32 [rows][k]       grid (rows,1,1)/256
 // kernel_swiglu_quantize_i8_convrot        params {k = 4096, row_stride = 8192}
 //   [1] x12 f32 [rows][8192] [2] q int8 [rows][4096] [3] scale [rows]     grid (rows,1,1)/256
+// kernel_swiglu_f32                        same, [2] dst f32 [rows][4096]
 // kernel_quantize_i8_convrot               [1] x [2] q [3] scale          grid (rows,1,1)/256
 // kernel_mul_mm_i8_convrot_64x128          [1] weight [2] activation [3] act_scale
 //   [4] weight_scale [5] bias [6] dst [7] gate [8] residual
 //   grid (ceil(n/128), ceil(rows/64), 1) threads (128, 1, 1)
+// kernel_mul_mm_f16_64x128                 [1] weight f16 [n][k] [2] activation f32 [rows][k]
+//   [3] bias [4] dst [5] gate [6] residual, same grid
+//
+// Weight precision selects the path: the dtype of `dit.blocks.0.attn.qkv.weight` is I8 for
+// vosr2_w8a8_convrot (quantize activations, int8 GEMM with weight scales) and F16 for
+// vosr2_fp16 (f32 activations straight into the FP16 tensor GEMM, no quantization).
 // kernel_vosr_qkv_prep_f16 / kernel_vosr_ca_qkv_prep_f16   params KArgsQkvPrep
 //   grid (tokens, ceil(heads/4), batch) threads (128, 1, 1)
 // kernel_flash_attn_nax_d64   params KArgsFlashAttn
@@ -145,12 +152,32 @@ const void* wmat_i8(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
     if (t.dtype != "I8") {
         fprintf(stderr,
-                "dit: tensor '%s' has dtype %s; this stage requires W8A8 ConvRot weights (I8).\n"
-                "     Re-pack the checkpoint with W8A8 DiT weights.\n",
+                "dit: tensor '%s' has dtype %s; the W8A8 path requires int8 weights (I8).\n"
+                "     Re-pack the checkpoint, or point -c at vosr2_fp16 for the F16 path.\n",
                 name.c_str(), t.dtype.c_str());
         abort();
     }
     return t.data;
+}
+
+const void* wmat_f16(const SafetensorsFile& w, const std::string& name) {
+    const TensorView& t = w.get(name);
+    if (t.dtype != "F16") {
+        fprintf(stderr, "dit: tensor '%s' has dtype %s; the FP16 path requires F16 weights.\n",
+                name.c_str(), t.dtype.c_str());
+        abort();
+    }
+    return t.data;
+}
+
+// I8 selects the W8A8 ConvRot path, F16 the FP16 path; anything else is a broken checkpoint.
+bool is_i8(const SafetensorsFile& w, const std::string& name) {
+    const std::string& dt = w.get(name).dtype;
+    if (dt == "I8") return true;
+    if (dt == "F16") return false;
+    fprintf(stderr, "dit: tensor '%s' has unsupported dtype %s (want I8 or F16)\n",
+            name.c_str(), dt.c_str());
+    abort();
 }
 
 const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
@@ -222,6 +249,23 @@ void rms_mul_add_f32(gpu::Device& dev, int rows, int k, float eps, const void* x
                  {x, f0, f1, out});
 }
 
+// FP16 weight GEMM: weight [n][k] f16, activation [rows][k] f32, both row major.
+void gemm_f16(gpu::Device& dev, int k, int n, int rows, const void* W, const void* A,
+              const void* bias, void* out, const void* gate, const void* residual) {
+    KArgsGemmF16 p{};
+    p.k = k;
+    p.n = n;
+    p.rows = rows;
+    p.has_bias = bias ? 1 : 0;
+    p.has_gate = gate ? 1 : 0;
+    p.has_residual = residual ? 1 : 0;
+    p.gate_stride = 0;
+    p.tokens_per_batch = DIT_TOKENS;
+    dev.dispatch("kernel_mul_mm_f16_64x128", (uint32_t)((n + 127) / 128),
+                 (uint32_t)((rows + 63) / 64), 1, 128, 1, 1, &p, sizeof(p),
+                 {W, A, bias, out, gate, residual});
+}
+
 void swiglu_quant(gpu::Device& dev, int rows, const void* x12, void* q, void* scl) {
     KArgsConvRotQuant p{};
     p.k = DIT_HIDDEN;
@@ -230,6 +274,16 @@ void swiglu_quant(gpu::Device& dev, int rows, const void* x12, void* q, void* sc
     p.eps = 0.0f;
     dev.dispatch("kernel_swiglu_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p,
                  sizeof(p), {x12, q, scl});
+}
+
+// FP16 path: silu(x1) * x2 into f32 [rows][4096].
+void swiglu_f32(gpu::Device& dev, int rows, const void* x12, void* out) {
+    KArgsConvRotQuant p{};
+    p.k = DIT_HIDDEN;
+    p.rows = rows;
+    p.row_stride = (uint32_t)DIT_HIDDEN12;
+    p.eps = 0.0f;
+    dev.dispatch("kernel_swiglu_f32", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p), {x12, out});
 }
 
 void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* q, void* scl) {
@@ -409,6 +463,8 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     const int D = DIT_DIM;
     const int TOK = DIT_TOKENS;
     const int rows_max = bmax * TOK;
+    const bool dit_i8 = is_i8(weights, "dit.blocks.0.attn.qkv.weight");
+    const bool explicit_q = (z_ca_q != nullptr && z_ca_scale != nullptr);
 
     // ---- modulation tensors (t1_* fast path, host fallback) ----
     const bool have_t1 = weights.has("dit.blocks.0.t1_f0_msa");
@@ -445,50 +501,49 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     const void* fl_b = f32_tensor(weights, "dit.final_layer.linear.bias");
 
     // ---- buffers ----
-    auto alloc = [&](size_t n_elems, size_t elem) {
-        gpu::Buf b = dev.alloc(n_elems * elem);
-        if (!b.ok()) {
-            fprintf(stderr, "dit: allocation of %zu bytes failed\n", n_elems * elem);
-            abort();
+    auto ensure = [&](gpu::Buf& b, size_t n_elems, size_t elem) -> gpu::Buf& {
+        const size_t need = n_elems * elem;
+        if (!b.ok() || b.bytes < need) {
+            if (b.ok()) dev.free_buf(b);
+            b = dev.alloc(need);
+            if (!b.ok()) {
+                fprintf(stderr, "dit: allocation of %zu bytes failed\n", need);
+                abort();
+            }
         }
         return b;
     };
     const size_t lat_elems = (size_t)LAT_CH * lh * lw;
-    gpu::Buf b_lq = alloc(lat_elems, 4);
-    gpu::Buf b_z = alloc(lat_elems, 4);
-    gpu::Buf b_coords = alloc((size_t)bmax * 2, 4);
-    gpu::Buf b_x = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_xq = alloc((size_t)rows_max * D, 1);
-    gpu::Buf b_xs = alloc((size_t)rows_max, 4);
-    gpu::Buf b_qkv = alloc((size_t)rows_max * 3 * D, 4);
-    gpu::Buf b_q = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_k = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_v = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_attn = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_attni = alloc((size_t)rows_max * D, 1);
-    gpu::Buf b_attns = alloc((size_t)rows_max, 4);
-    gpu::Buf b_caq = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_caqi = alloc((size_t)rows_max * D, 1);
-    gpu::Buf b_caqs = alloc((size_t)rows_max, 4);
-    gpu::Buf b_cakv = alloc((size_t)rows_max * 2 * D, 4);
-    gpu::Buf b_caq2 = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_cak = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_cav = alloc((size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf b_caout = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_caouti = alloc((size_t)rows_max * D, 1);
-    gpu::Buf b_caouts = alloc((size_t)rows_max, 4);
-    gpu::Buf b_x12 = alloc((size_t)rows_max * DIT_HIDDEN12, 4);
-    gpu::Buf b_hq = alloc((size_t)rows_max * DIT_HIDDEN, 1);
-    gpu::Buf b_hs = alloc((size_t)rows_max, 4);
-    gpu::Buf b_xmod = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_ut = alloc((size_t)bmax * LAT_CH * DIT_SIDE * DIT_SIDE, 4);
-    gpu::Buf b_zca = alloc((size_t)rows_max * D, 4);
-    gpu::Buf b_zcai = alloc((size_t)rows_max * D, 1);
-    gpu::Buf b_zcas = alloc((size_t)rows_max, 4);
-    gpu::Buf b_acc = alloc((size_t)LAT_CH * lh * lw, 4);
-    gpu::Buf b_wacc = alloc((size_t)lh * lw, 4);
-    gpu::Buf b_gw = alloc((size_t)LAT_CH * DIT_SIDE * DIT_SIDE, 4);
-    gpu::Buf b_blend = alloc((size_t)LAT_CH * lh * lw, 4);
+    static gpu::Buf s_lq, s_z, s_coords, s_x, s_xq, s_xs, s_qkv, s_q, s_k, s_v;
+    static gpu::Buf s_attn, s_x12, s_hq, s_hs, s_ut, s_zca, s_zcai, s_zcas;
+    static gpu::Buf s_acc, s_wacc, s_gw, s_blend;
+
+    gpu::Buf& b_lq = ensure(s_lq, lat_elems, 4);
+    gpu::Buf& b_z = ensure(s_z, lat_elems, 4);
+    gpu::Buf& b_coords = ensure(s_coords, (size_t)bmax * 2, 4);
+    gpu::Buf& b_x = ensure(s_x, (size_t)rows_max * D, 4);
+    gpu::Buf& b_xq = ensure(s_xq, (size_t)rows_max * D, 1);
+    gpu::Buf& b_xs = ensure(s_xs, (size_t)rows_max, 4);
+    gpu::Buf& b_qkv = ensure(s_qkv, (size_t)rows_max * 3 * D, 4);
+    gpu::Buf& b_q = ensure(s_q, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+    gpu::Buf& b_k = ensure(s_k, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+    gpu::Buf& b_v = ensure(s_v, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
+    gpu::Buf& b_attn = ensure(s_attn, (size_t)rows_max * D, 4);
+    gpu::Buf& b_x12 = ensure(s_x12, (size_t)rows_max * DIT_HIDDEN12, 4);
+    gpu::Buf& b_hq = ensure(s_hq, (size_t)rows_max * DIT_HIDDEN, dit_i8 ? 1 : 4);
+    gpu::Buf& b_hs = ensure(s_hs, (size_t)rows_max, 4);
+    gpu::Buf& b_ut = ensure(s_ut, (size_t)bmax * LAT_CH * DIT_SIDE * DIT_SIDE, 4);
+    gpu::Buf& b_zca = ensure(s_zca, (size_t)rows_max * D, 4);
+    gpu::Buf& b_zcai = ensure(s_zcai, (size_t)rows_max * D, 1);
+    gpu::Buf& b_zcas = ensure(s_zcas, (size_t)rows_max, 4);
+    gpu::Buf& b_acc = ensure(s_acc, (size_t)LAT_CH * lh * lw, 4);
+    gpu::Buf& b_wacc = ensure(s_wacc, (size_t)lh * lw, 4);
+    gpu::Buf& b_gw = ensure(s_gw, (size_t)LAT_CH * DIT_SIDE * DIT_SIDE, 4);
+    gpu::Buf& b_blend = ensure(s_blend, (size_t)LAT_CH * lh * lw, 4);
+
+    gpu::Buf& b_caq2 = b_q;
+    gpu::Buf& b_cak = b_k;
+    gpu::Buf& b_cav = b_v;
 
     memset(b_acc.p, 0, (size_t)LAT_CH * lh * lw * 4);
     memset(b_wacc.p, 0, (size_t)lh * lw * 4);
@@ -500,25 +555,25 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     float* xs = b_xs.as<float>();
     float* qkvbuf = b_qkv.as<float>();
     float* attn = b_attn.as<float>();
-    int8_t* attnq = b_attni.as<int8_t>();
-    float* attns = b_attns.as<float>();
-    float* caq = b_caq.as<float>();
-    int8_t* caqi = b_caqi.as<int8_t>();
-    float* caqs = b_caqs.as<float>();
-    float* cakv = b_cakv.as<float>();
-    float* caout = b_caout.as<float>();
-    int8_t* caoutq = b_caouti.as<int8_t>();
-    float* caouts = b_caouts.as<float>();
+    int8_t* attnq = xq;
+    float* attns = xs;
+    float* caq = qkvbuf;
+    int8_t* caqi = xq;
+    float* caqs = xs;
+    float* cakv = qkvbuf + (size_t)rows_max * D;
+    float* caout = attn;
+    int8_t* caoutq = xq;
+    float* caouts = xs;
     float* x12 = b_x12.as<float>();
     int8_t* hq = b_hq.as<int8_t>();
+    float* hqf = b_hq.as<float>(); // FP16 mode: SwiGLU writes f32, the GEMM reads f32
     float* hs = b_hs.as<float>();
-    float* xmod = b_xmod.as<float>();
+    float* xmod = attn;
+    float* xn = attn; // FP16 mode normalised activation; attn is free at that point
     float* ut = b_ut.as<float>();
     float* zca_g = b_zca.as<float>();
     int8_t* zcai_g = b_zcai.as<int8_t>();
     float* zcas_g = b_zcas.as<float>();
-    const bool explicit_q = (z_ca_q != nullptr && z_ca_scale != nullptr);
-
     gauss2d(dev, LAT_CH, DIT_SIDE, DIT_SIDE, b_gw.p);
 
     const size_t tile_lat = (size_t)Z_TOKENS * D;
@@ -531,16 +586,15 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
         for (int i = 0; i < B; ++i) {
             coords[i * 2 + 0] = tile_coords[(size_t)(start + i)].first;
             coords[i * 2 + 1] = tile_coords[(size_t)(start + i)].second;
-            if (explicit_q) {
-                memcpy(zcai_g + (size_t)i * tile_lat, z_ca_q + (size_t)(start + i) * tile_lat,
-                       sizeof(int8_t) * tile_lat);
-                memcpy(zcas_g + (size_t)i * Z_TOKENS,
-                       z_ca_scale + (size_t)(start + i) * Z_TOKENS,
-                       sizeof(float) * (size_t)Z_TOKENS);
-            } else {
-                memcpy(zca_g + (size_t)i * tile_lat, z_ca + (size_t)(start + i) * tile_lat,
-                       sizeof(float) * tile_lat);
-            }
+        }
+        // the batch window [start, start + B) is contiguous on both sides, so one copy
+        if (explicit_q) {
+            memcpy(zcai_g, z_ca_q + (size_t)start * tile_lat,
+                   sizeof(int8_t) * tile_lat * (size_t)B);
+            memcpy(zcas_g, z_ca_scale + (size_t)start * Z_TOKENS,
+                   sizeof(float) * (size_t)Z_TOKENS * (size_t)B);
+        } else {
+            memcpy(zca_g, z_ca + (size_t)start * tile_lat, sizeof(float) * tile_lat * (size_t)B);
         }
 
         dev.begin();
@@ -558,7 +612,7 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
             p.patch = 2;
             x_embed(dev, p, b_lq.p, b_z.p, b_coords.p, xe_w, xe_b, x);
         }
-        if (!explicit_q) quantize_i8(dev, rows, D, zca_g, zcai_g, zcas_g);
+        if (dit_i8 && !explicit_q) quantize_i8(dev, rows, D, zca_g, zcai_g, zcas_g);
         if (dv_dump_dir()) {
             dev.commit();
             dv_dump("dit_x_embed.bin", x, (size_t)rows * D, 4);
@@ -585,11 +639,19 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
             const float* f1_mlp = block_mod(b, 4);
             const float* gate_mlp = block_mod(b, 5);
 
-            // --- self attention ---
-            rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_msa, f1_msa, xq, xs);
-            gemm_i8(dev, D, 3 * D, rows, wmat_i8(weights, qkv_name), xq, xs,
-                    wscale(weights, qkv_name), weights.get(base + ".attn.qkv.bias").data, qkvbuf,
-                    nullptr, nullptr);
+            // ---- self attention ----
+            {
+                const void* bias = weights.get(base + ".attn.qkv.bias").data;
+                if (dit_i8) {
+                    rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_msa, f1_msa, xq, xs);
+                    gemm_i8(dev, D, 3 * D, rows, wmat_i8(weights, qkv_name), xq, xs,
+                            wscale(weights, qkv_name), bias, qkvbuf, nullptr, nullptr);
+                } else {
+                    rms_mul_add_f32(dev, rows, D, 1e-6f, x, f0_msa, f1_msa, xn);
+                    gemm_f16(dev, D, 3 * D, rows, wmat_f16(weights, qkv_name), xn, bias, qkvbuf,
+                             nullptr, nullptr);
+                }
+            }
             KArgsQkvPrep qp{};
             qp.tokens = TOK;
             qp.num_heads = DIT_HEADS;
@@ -618,10 +680,17 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
             fa.scale = 1.0f / std::sqrt((float)DIT_HEAD_DIM);
             fa.pad0 = fa.pad1 = fa.pad2 = 0;
             flash_attn(dev, fa, b_q.p, b_k.p, b_v.p, attn);
-            quantize_i8(dev, rows, D, attn, attnq, attns);
-            gemm_i8(dev, D, D, rows, wmat_i8(weights, proj_name), attnq, attns,
-                    wscale(weights, proj_name), weights.get(base + ".attn.proj.bias").data, x,
-                    gate_msa, x);
+            {
+                const void* bias = weights.get(base + ".attn.proj.bias").data;
+                if (dit_i8) {
+                    quantize_i8(dev, rows, D, attn, attnq, attns);
+                    gemm_i8(dev, D, D, rows, wmat_i8(weights, proj_name), attnq, attns,
+                            wscale(weights, proj_name), bias, x, gate_msa, x);
+                } else {
+                    gemm_f16(dev, D, D, rows, wmat_f16(weights, proj_name), attn, bias, x,
+                             gate_msa, x);
+                }
+            }
 
             if (b == 0 && dv_dump_dir()) {
                 dev.commit();
@@ -629,18 +698,29 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
                 dv_dump("dit_b0_attn.bin", attn, (size_t)rows * D, 4);
                 dv_dump("dit_b0_x1.bin", x, (size_t)rows * D, 4);
                 dv_dump("dit_b0_q.bin", b_q.p, (size_t)B * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-                dv_dump("dit_b0_attnq.bin", attnq, (size_t)rows * D, 1);
-                dv_dump("dit_b0_attns.bin", attns, (size_t)rows, 4);
+                if (dit_i8) {
+                    dv_dump("dit_b0_attnq.bin", attnq, (size_t)rows * D, 1);
+                    dv_dump("dit_b0_attns.bin", attns, (size_t)rows, 4);
+                }
                 dev.begin();
             }
             // --- cross attention against z_ca ---
-            quantize_i8(dev, rows, D, x, caqi, caqs);
-            gemm_i8(dev, D, D, rows, wmat_i8(weights, caq_name), caqi, caqs,
-                    wscale(weights, caq_name),
-                    weights.get(base + ".cross_attn.q_linear.bias").data, caq, nullptr, nullptr);
-            gemm_i8(dev, D, 2 * D, rows, wmat_i8(weights, cakv_name), zcai_g, zcas_g,
-                    wscale(weights, cakv_name),
-                    weights.get(base + ".cross_attn.kv_linear.bias").data, cakv, nullptr, nullptr);
+            {
+                const void* q_bias = weights.get(base + ".cross_attn.q_linear.bias").data;
+                const void* kv_bias = weights.get(base + ".cross_attn.kv_linear.bias").data;
+                if (dit_i8) {
+                    quantize_i8(dev, rows, D, x, caqi, caqs);
+                    gemm_i8(dev, D, D, rows, wmat_i8(weights, caq_name), caqi, caqs,
+                            wscale(weights, caq_name), q_bias, caq, nullptr, nullptr);
+                    gemm_i8(dev, D, 2 * D, rows, wmat_i8(weights, cakv_name), zcai_g, zcas_g,
+                            wscale(weights, cakv_name), kv_bias, cakv, nullptr, nullptr);
+                } else {
+                    gemm_f16(dev, D, D, rows, wmat_f16(weights, caq_name), x, q_bias, caq,
+                             nullptr, nullptr);
+                    gemm_f16(dev, D, 2 * D, rows, wmat_f16(weights, cakv_name), zca_g, kv_bias,
+                             cakv, nullptr, nullptr);
+                }
+            }
             KArgsQkvPrep cap{};
             cap.tokens = TOK;
             cap.num_heads = DIT_HEADS;
@@ -655,10 +735,17 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
                            weights.get(base + ".cross_attn.k_norm.weight").data, b_caq2.p,
                            b_cak.p, b_cav.p);
             flash_attn(dev, fa, b_caq2.p, b_cak.p, b_cav.p, caout);
-            quantize_i8(dev, rows, D, caout, caoutq, caouts);
-            gemm_i8(dev, D, D, rows, wmat_i8(weights, caproj_name), caoutq, caouts,
-                    wscale(weights, caproj_name),
-                    weights.get(base + ".cross_attn.proj.bias").data, x, nullptr, x);
+            {
+                const void* bias = weights.get(base + ".cross_attn.proj.bias").data;
+                if (dit_i8) {
+                    quantize_i8(dev, rows, D, caout, caoutq, caouts);
+                    gemm_i8(dev, D, D, rows, wmat_i8(weights, caproj_name), caoutq, caouts,
+                            wscale(weights, caproj_name), bias, x, nullptr, x);
+                } else {
+                    gemm_f16(dev, D, D, rows, wmat_f16(weights, caproj_name), caout, bias, x,
+                             nullptr, x);
+                }
+            }
 
             if (b == 0 && dv_dump_dir()) {
                 dev.commit();
@@ -667,14 +754,25 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
                 dev.begin();
             }
             // --- SwiGLU mlp ---
-            rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_mlp, f1_mlp, xq, xs);
-            gemm_i8(dev, D, DIT_HIDDEN12, rows, wmat_i8(weights, w12_name), xq, xs,
-                    wscale(weights, w12_name), weights.get(base + ".mlp.w12.bias").data, x12,
-                    nullptr, nullptr);
-            swiglu_quant(dev, rows, x12, hq, hs);
-            gemm_i8(dev, DIT_HIDDEN, D, rows, wmat_i8(weights, w3_name), hq, hs,
-                    wscale(weights, w3_name), weights.get(base + ".mlp.w3.bias").data, x,
-                    gate_mlp, x);
+            {
+                const void* w12_bias = weights.get(base + ".mlp.w12.bias").data;
+                const void* w3_bias = weights.get(base + ".mlp.w3.bias").data;
+                if (dit_i8) {
+                    rms_mul_add_quant(dev, rows, D, 1e-6f, x, f0_mlp, f1_mlp, xq, xs);
+                    gemm_i8(dev, D, DIT_HIDDEN12, rows, wmat_i8(weights, w12_name), xq, xs,
+                            wscale(weights, w12_name), w12_bias, x12, nullptr, nullptr);
+                    swiglu_quant(dev, rows, x12, hq, hs);
+                    gemm_i8(dev, DIT_HIDDEN, D, rows, wmat_i8(weights, w3_name), hq, hs,
+                            wscale(weights, w3_name), w3_bias, x, gate_mlp, x);
+                } else {
+                    rms_mul_add_f32(dev, rows, D, 1e-6f, x, f0_mlp, f1_mlp, xn);
+                    gemm_f16(dev, D, DIT_HIDDEN12, rows, wmat_f16(weights, w12_name), xn, w12_bias,
+                             x12, nullptr, nullptr);
+                    swiglu_f32(dev, rows, x12, hqf);
+                    gemm_f16(dev, DIT_HIDDEN, D, rows, wmat_f16(weights, w3_name), hqf, w3_bias, x,
+                             gate_mlp, x);
+                }
+            }
         }
 
         if (dv_dump_dir()) {
@@ -716,11 +814,7 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     dev.commit();
     memcpy(out_u_blended, b_blend.p, sizeof(float) * (size_t)LAT_CH * lh * lw);
 
-    for (gpu::Buf* b : {&b_lq, &b_z, &b_coords, &b_x, &b_xq, &b_xs, &b_qkv, &b_q, &b_k, &b_v,
-                        &b_attn, &b_attni, &b_attns, &b_caq, &b_caqi, &b_caqs, &b_cakv, &b_caq2,
-                        &b_cak, &b_cav, &b_caout, &b_caouti, &b_caouts, &b_x12, &b_hq, &b_hs,
-                        &b_xmod, &b_ut, &b_zca, &b_zcai, &b_zcas, &b_acc, &b_wacc, &b_gw,
-                        &b_blend, &mods_gpu, &fin_gpu}) {
+    for (gpu::Buf* b : {&mods_gpu, &fin_gpu}) {
         if (b->ok()) dev.free_buf(*b);
     }
 }

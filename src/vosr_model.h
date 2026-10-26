@@ -1,0 +1,151 @@
+#pragma once
+#include "gpu.h"
+#include "safetensors.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vosr {
+
+// ============================================================================
+// Shared Kernel Parameter Structs (mirrored in shaders/*.metal)
+// ============================================================================
+
+struct KArgsConvRotQuant {
+    int32_t k;
+    int32_t rows;
+    uint32_t row_stride; // in floats (or halves)
+    float eps;
+};
+
+struct KArgsGemmI8ConvRot {
+    int32_t k;
+    int32_t n;
+    int32_t rows;
+    int32_t has_bias;
+    int32_t has_gate;
+    int32_t has_residual;
+    int32_t gate_stride; // 0 if gate is [1, n], n if gate is [B, n] with B = rows / 1024
+    int32_t tokens_per_batch; // 1024
+};
+
+struct KArgsGemmF16 {
+    int32_t k;
+    int32_t n;
+    int32_t rows;
+    int32_t has_bias;
+    int32_t has_gate;
+    int32_t has_residual;
+    int32_t gate_stride;
+    int32_t tokens_per_batch;
+};
+
+struct KArgsQkvPrep {
+    int32_t tokens;     // e.g. 1024 or 1025
+    int32_t num_heads;  // 24 for DiT, 16 for DINOv2
+    int32_t head_dim;   // 64
+    int32_t batch;      // number of tiles in batch
+    int32_t use_qk_norm;
+    int32_t use_rope;
+    float eps;
+    float pad0;
+};
+
+struct KArgsFlashAttn {
+    int32_t Sq;         // query tokens per tile (1024 or 1025)
+    int32_t Sk;         // key tokens per tile (1024 or 1025)
+    int32_t num_heads;  // 24 or 16
+    int32_t batch;      // number of tiles in batch
+    float scale;        // 1.0f / sqrt(64.0f) = 0.125f
+    int32_t pad0, pad1, pad2;
+};
+
+struct KArgsVaeConv2d {
+    int32_t IC;
+    int32_t OC;
+    int32_t IH;
+    int32_t IW;
+    int32_t OH;
+    int32_t OW;
+    int32_t KH;
+    int32_t KW;
+    int32_t stride;
+    int32_t pad_top;
+    int32_t pad_left;
+    int32_t pad_bottom;
+    int32_t pad_right;
+    int32_t has_bias;
+    int32_t has_residual;
+    int32_t clamp_m1_p1;
+};
+
+struct KArgsVaeNormPad {
+    int32_t C;
+    int32_t H;
+    int32_t W;
+    int32_t pad_top;
+    int32_t pad_left;
+    int32_t pad_bottom;
+    int32_t pad_right;
+    int32_t apply_silu;
+};
+
+// ============================================================================
+// Workspace & Pipeline Context
+// ============================================================================
+
+struct VosrConfig {
+    int upscale = 1;
+    int tile_size = 512;       // pixel tile size for DiT (latent 64x64)
+    int tile_overlap = 64;     // pixel tile overlap for DiT (latent 8)
+    int vae_tile_size = 512;   // pixel tile size for VAE (0 = untiled; 512 keeps tiles in M5 Max SLC)
+    int vae_tile_overlap = 64;
+    int batch_tiles = 8;       // number of tiles batched together in DINOv2 & DiT
+    int infer_steps = 1;
+    uint32_t seed = 42;
+    bool wavelet_fix = true;
+    bool even_tiles = false;   // if true, avoid near-duplicate tiny tail tiles
+    std::string noise_file;    // optional raw float32 [1, 16, lh, lw] noise file for exact parity checks
+    std::string dump_dir;      // optional directory to dump intermediate tensors for parity verification
+};
+
+struct VosrTimings {
+    double load_ms = 0.0;
+    double resize_ms = 0.0;
+    double vae_encode_ms = 0.0;
+    double dinov2_ms = 0.0;
+    double dit_ms = 0.0;
+    double vae_decode_ms = 0.0;
+    double wavelet_ms = 0.0;
+    double save_ms = 0.0;
+    double total_gpu_ms = 0.0;
+    double total_wall_ms = 0.0;
+};
+
+// Stage entry points implemented in src/vae.cpp, src/dinov2.cpp, src/dit.cpp
+void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
+                          const float* lq_rgb, int H, int W,
+                          float* out_latent, int lh, int lw,
+                          int vae_tile_size, int vae_tile_overlap);
+
+void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
+                          const float* sr_latent, int lh, int lw,
+                          float* out_rgb, int H, int W,
+                          int vae_tile_size, int vae_tile_overlap);
+
+void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weights,
+                                   const float* lq_rgb, int H, int W,
+                                   const std::vector<std::pair<int, int>>& tile_coords,
+                                   int lt_size, int batch_tiles,
+                                   float* out_z_ca, int8_t* out_z_ca_q, float* out_z_ca_scale);
+
+void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
+                          const float* lq_latent, const float* z_latent,
+                          int lh, int lw,
+                          const std::vector<std::pair<int, int>>& tile_coords,
+                          int lt_size, int batch_tiles,
+                          float t_cur,
+                          const float* z_ca, const int8_t* z_ca_q, const float* z_ca_scale,
+                          float* out_u_blended);
+
+} // namespace vosr

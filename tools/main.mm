@@ -15,14 +15,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace vosr {
 
 struct RunOptions {
     std::string weights_path;
     std::string metallib_path;
-    std::string input_path;
-    std::string output_path;
+    std::vector<std::string> inputs;  // every input is paired with one output
+    std::vector<std::string> outputs;
+    bool warmup = false;
     VosrConfig cfg;
 };
 
@@ -34,17 +36,17 @@ namespace {
 
 void usage(const char* argv0) {
     fprintf(stderr,
-            "usage: %s -c <weights.safetensors> -i <input image> -o <output image> [options]\n"
+            "usage: %s -c <weights.safetensors> -i <in> -o <out> [-i <in> -o <out> ...] [options]\n"
             "\n"
             "  -c, --checkpoint PATH     packed weights (.safetensors)\n"
-            "  -i, --input PATH          low quality input image\n"
-            "  -o, --output PATH         output image (.png or .jpg)\n"
+            "  -i, --input PATH          low quality input image (repeatable, one -o each)\n"
+            "  -o, --output PATH         output image (.png or .jpg), pairs with the previous -i\n"
             "      --metallib PATH       metallib (default build/vosr.metallib)\n"
             "  -u, --upscale N           input upscale factor before restoration (default 1)\n"
             "      --tile-size N         DiT pixel tile size, 0 disables tiling (default 512)\n"
             "      --tile-overlap N      DiT pixel tile overlap (default 64)\n"
-            "      --vae-tile-size N     VAE pixel tile size, 0 disables tiling (default 1536)\n"
-            "      --vae-tile-overlap N  VAE pixel tile overlap (default 192)\n"
+            "      --vae-tile-size N     VAE pixel tile size, 0 disables tiling (default 512)\n"
+            "      --vae-tile-overlap N  VAE pixel tile overlap (default 64)\n"
             "      --batch-tiles N       tiles per DINOv2 / DiT batch (default 8)\n"
             "      --infer-steps N       flow matching steps (default 1)\n"
             "      --seed N              noise seed (default 42)\n"
@@ -52,6 +54,7 @@ void usage(const char* argv0) {
             "      --dump-dir DIR        write float32 intermediate tensors\n"
             "      --align METHOD        wavelet | nofix (default wavelet)\n"
             "      --even-tiles          evenly spaced tile starts instead of tail snapping\n"
+            "      --warmup              run the whole input list twice, time the second pass\n"
             "  -h, --help                this message\n",
             argv0);
 }
@@ -75,9 +78,9 @@ int main(int argc, char** argv) {
             if (a == "-c" || a == "--checkpoint") {
                 opt.weights_path = val(a.c_str());
             } else if (a == "-i" || a == "--input") {
-                opt.input_path = val(a.c_str());
+                opt.inputs.push_back(val(a.c_str()));
             } else if (a == "-o" || a == "--output") {
-                opt.output_path = val(a.c_str());
+                opt.outputs.push_back(val(a.c_str()));
             } else if (a == "--metallib") {
                 opt.metallib_path = val(a.c_str());
             } else if (a == "-u" || a == "--upscale") {
@@ -113,6 +116,8 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--even-tiles") {
                 opt.cfg.even_tiles = true;
+            } else if (a == "--warmup") {
+                opt.warmup = true;
             } else if (a == "-h" || a == "--help") {
                 usage(argv[0]);
                 return 0;
@@ -123,8 +128,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (opt.weights_path.empty() || opt.input_path.empty() || opt.output_path.empty()) {
+        if (opt.weights_path.empty() || opt.inputs.empty() || opt.outputs.empty()) {
             usage(argv[0]);
+            return 2;
+        }
+        if (opt.inputs.size() != opt.outputs.size()) {
+            fprintf(stderr, "vosr-native: %zu inputs but %zu outputs; give one -o per -i\n",
+                    opt.inputs.size(), opt.outputs.size());
             return 2;
         }
 

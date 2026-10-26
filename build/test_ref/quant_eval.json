@@ -1,0 +1,503 @@
+{
+  "reference": {
+    "image": "/Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png",
+    "image_size": [
+      512,
+      512
+    ],
+    "device": "mps",
+    "seed": 42,
+    "noise_generator": "torch.Generator(device='cpu').manual_seed(42) -> randn(1,16,64,64)",
+    "infer_steps": 1,
+    "t_schedule": "linear 1.0 -> 0.0",
+    "tile_size": 512,
+    "tile_overlap": 32,
+    "vae_tile_size": 0,
+    "pipeline": "VAE encode -> DINOv2 blocks 0..17 -> layer_norm+mlp_ca -> DiT(t=1,r=0) -> z-u -> VAE decode",
+    "seconds_fp32": 46.4,
+    "sanity_sr_vs_lq": {
+      "psnr_db": 26.633855643310746,
+      "ssim": 0.8362909239969353,
+      "note": "1x refinement: the SR output must stay close to the LQ input"
+    },
+    "torch": "2.14.1"
+  },
+  "metric_definitions": {
+    "rel_l2": "||a-b||_2 / ||b||_2 over the whole tensor",
+    "psnr_db": "10*log10(1/MSE), RGB in [0,1], peak 1.0",
+    "ssim": "per-channel SSIM averaged; 11x11 Gaussian sigma=1.5, C1=0.01^2, C2=0.03^2",
+    "delta_e2000": "CIEDE2000 (Sharma 2005) on sRGB->D65 CIELAB, kL=kC=kH=1, mean/max per pixel",
+    "delta_e76": "CIE76 Euclidean distance in CIELAB, mean/max per pixel"
+  },
+  "variant_definitions": {
+    "fp32": "original FP32 checkpoints",
+    "bf16": "shipped heavy weights + GEMM activations bfloat16, FP32 accumulate; VAE conv bf16 weights",
+    "fp16": "shipped heavy weights + GEMM activations float16, FP32 accumulate; VAE conv F16 weights",
+    "w8a8": "ConvRot H256 INT8 weights (per-row absmax/127) + dynamic H256 INT8 activations (per-token absmax/127); VAE conv F16 as shipped",
+    "w4a8": "ConvRot H256 INT4 weights (group-64 along IC, absmax/7) + dynamic H256 INT8 activations; VAE conv F16 as shipped"
+  },
+  "dumps": {
+    "lq_rgb": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/lq_rgb.bin",
+      "shape": [
+        1,
+        3,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "bytes": 3145728,
+      "absmax": 1.0,
+      "mean": -0.5780856013298035,
+      "rms": 0.7528645992279053
+    },
+    "vae_enc_latent": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/vae_enc_latent.bin",
+      "shape": [
+        1,
+        16,
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 262144,
+      "absmax": 2.059903860092163,
+      "mean": 0.0359058603644371,
+      "rms": 0.6162194609642029
+    },
+    "dino_input_448": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/dino_input_448.bin",
+      "shape": [
+        1,
+        3,
+        448,
+        448
+      ],
+      "dtype": "float32",
+      "bytes": 2408448,
+      "absmax": 2.640000104904175,
+      "mean": -1.05103600025177,
+      "rms": 1.5416814088821411
+    },
+    "dino_layer17": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/dino_layer17.bin",
+      "shape": [
+        1,
+        1024,
+        1024
+      ],
+      "dtype": "float32",
+      "bytes": 4194304,
+      "absmax": 86.73826599121094,
+      "mean": 0.05602458491921425,
+      "rms": 0.3620827794075012
+    },
+    "dino_z_ca": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/dino_z_ca.bin",
+      "shape": [
+        1,
+        1024,
+        1536
+      ],
+      "dtype": "float32",
+      "bytes": 6291456,
+      "absmax": 1.1918323040008545,
+      "mean": -0.002198565984144807,
+      "rms": 0.23884963989257812
+    },
+    "noise_z": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/noise_z.bin",
+      "shape": [
+        1,
+        16,
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 262144,
+      "absmax": 4.590487003326416,
+      "mean": -4.7307927161455154e-05,
+      "rms": 1.0059928894042969
+    },
+    "dit_u_out": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/dit_u_out.bin",
+      "shape": [
+        1,
+        16,
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 262144,
+      "absmax": 5.241629123687744,
+      "mean": 0.006396666169166565,
+      "rms": 1.1781089305877686
+    },
+    "sr_latent": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/sr_latent.bin",
+      "shape": [
+        1,
+        16,
+        64,
+        64
+      ],
+      "dtype": "float32",
+      "bytes": 262144,
+      "absmax": 2.1373608112335205,
+      "mean": -0.006443984806537628,
+      "rms": 0.6242823004722595
+    },
+    "vae_dec_rgb": {
+      "path": "/Users/ffrappo/works/repos/vosr-native/build/test_ref/vae_dec_rgb.bin",
+      "shape": [
+        1,
+        3,
+        512,
+        512
+      ],
+      "dtype": "float32",
+      "bytes": 3145728,
+      "absmax": 1.0,
+      "mean": -0.5878636240959167,
+      "rms": 0.7523240447044373
+    }
+  },
+  "fp32_determinism": {
+    "lq_rgb": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "vae_enc_latent": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "dino_input_448": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "dino_layer17": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "dino_z_ca": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "noise_z": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "dit_u_out": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "sr_latent": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "vae_dec_rgb": {
+      "rel_l2": 0.0,
+      "max_abs": 0.0
+    }
+  },
+  "variants": {
+    "fp32": {
+      "definition": "original FP32 checkpoint precision (this is the reference)",
+      "rel_l2": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.0,
+        "dino_z_ca": 0.0,
+        "noise_z": 0.0,
+        "dit_u_out": 0.0,
+        "sr_latent": 0.0,
+        "vae_dec_rgb": 0.0
+      },
+      "max_abs": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.0,
+        "dino_z_ca": 0.0,
+        "noise_z": 0.0,
+        "dit_u_out": 0.0,
+        "sr_latent": 0.0,
+        "vae_dec_rgb": 0.0
+      },
+      "dit_u_out": {
+        "rel_l2": 0.0
+      },
+      "sr_latent": {
+        "rel_l2": 0.0
+      },
+      "vae_enc_latent": {
+        "rel_l2": 0.0
+      },
+      "dino_layer17": {
+        "rel_l2": 0.0
+      },
+      "dino_z_ca": {
+        "rel_l2": 0.0
+      },
+      "vae_dec_rgb": {
+        "rel_l2": 0.0,
+        "psnr_db": 99.0,
+        "ssim": 1.0,
+        "delta_e2000_mean": 0.0,
+        "delta_e2000_max": 0.0,
+        "delta_e76_mean": 0.0,
+        "delta_e76_max": 0.0,
+        "mse": 0.0,
+        "max_abs": 0.0
+      }
+    },
+    "bf16": {
+      "definition": "shipped heavy weights + GEMM activations bfloat16, FP32 accumulate; VAE conv bf16 weights",
+      "seconds": 7.0,
+      "rel_l2": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0031348355315911998,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.010013433998110279,
+        "dino_z_ca": 0.007845640219077488,
+        "noise_z": 0.0,
+        "dit_u_out": 0.0027232945419646036,
+        "sr_latent": 0.0051392443922661565,
+        "vae_dec_rgb": 0.008205196573179625
+      },
+      "max_abs": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.012468218803405762,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.23252105712890625,
+        "dino_z_ca": 0.030159711837768555,
+        "noise_z": 0.0,
+        "dit_u_out": 0.10894894599914551,
+        "sr_latent": 0.10894894599914551,
+        "vae_dec_rgb": 0.4730996787548065
+      },
+      "dit_u_out": {
+        "rel_l2": 0.0027232945419646036
+      },
+      "vae_dec_rgb": {
+        "rel_l2": 0.008205196573179625,
+        "psnr_db": 50.21013489303506,
+        "ssim": 0.9977744375531202,
+        "delta_e2000_mean": 0.13766967058984453,
+        "delta_e2000_max": 21.05088175612125,
+        "delta_e76_mean": 0.2567280253243723,
+        "delta_e76_max": 24.10641909754625,
+        "mse": 9.527665703779304e-06,
+        "max_abs": 0.23654984310269356
+      },
+      "sr_latent": {
+        "rel_l2": 0.0051392443922661565
+      },
+      "vae_enc_latent": {
+        "rel_l2": 0.0031348355315911998
+      },
+      "dino_layer17": {
+        "rel_l2": 0.010013433998110279
+      },
+      "dino_z_ca": {
+        "rel_l2": 0.007845640219077488
+      }
+    },
+    "fp16": {
+      "definition": "shipped heavy weights + GEMM activations float16, FP32 accumulate; VAE conv F16 weights",
+      "seconds": 2.5,
+      "rel_l2": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0009212195694332981,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.0013030505805027655,
+        "dino_z_ca": 0.0010067791205504884,
+        "noise_z": 0.0,
+        "dit_u_out": 0.0006163780477417779,
+        "sr_latent": 0.0011631931950358064,
+        "vae_dec_rgb": 0.0014437538188789916
+      },
+      "max_abs": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0043984055519104,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.05374908447265625,
+        "dino_z_ca": 0.008246798068284988,
+        "noise_z": 0.0,
+        "dit_u_out": 0.03884260356426239,
+        "sr_latent": 0.038842618465423584,
+        "vae_dec_rgb": 0.10752815008163452
+      },
+      "dit_u_out": {
+        "rel_l2": 0.0006163780477417779
+      },
+      "vae_dec_rgb": {
+        "rel_l2": 0.0014437538188789916,
+        "psnr_db": 65.30188326125095,
+        "ssim": 0.9999058228203368,
+        "delta_e2000_mean": 0.0193736415624959,
+        "delta_e2000_max": 4.363429072048057,
+        "delta_e76_mean": 0.035638231456548916,
+        "delta_e76_max": 6.174279334849574,
+        "mse": 2.949929750796711e-07,
+        "max_abs": 0.05376407504081726
+      },
+      "sr_latent": {
+        "rel_l2": 0.0011631931950358064
+      },
+      "vae_enc_latent": {
+        "rel_l2": 0.0009212195694332981
+      },
+      "dino_layer17": {
+        "rel_l2": 0.0013030505805027655
+      },
+      "dino_z_ca": {
+        "rel_l2": 0.0010067791205504884
+      }
+    },
+    "w8a8": {
+      "definition": "ConvRot H256 INT8 weights (per-row absmax/127) + dynamic H256 INT8 activations (per-token absmax/127); VAE conv F16 as shipped",
+      "seconds": 9.0,
+      "rel_l2": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0009212195694332981,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.022985336022962433,
+        "dino_z_ca": 0.018315791572364362,
+        "noise_z": 0.0,
+        "dit_u_out": 0.003302172702593202,
+        "sr_latent": 0.0062316702428844425,
+        "vae_dec_rgb": 0.010043373722919751
+      },
+      "max_abs": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0043984055519104,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.8214340209960938,
+        "dino_z_ca": 0.057998884469270706,
+        "noise_z": 0.0,
+        "dit_u_out": 0.06658375263214111,
+        "sr_latent": 0.06658375263214111,
+        "vae_dec_rgb": 0.6396284699440002
+      },
+      "dit_u_out": {
+        "rel_l2": 0.003302172702593202
+      },
+      "vae_dec_rgb": {
+        "rel_l2": 0.010043373722919751,
+        "psnr_db": 48.453820827753624,
+        "ssim": 0.9981115663947125,
+        "delta_e2000_mean": 0.11064847750267388,
+        "delta_e2000_max": 28.419509937373025,
+        "delta_e76_mean": 0.20530191397249156,
+        "delta_e76_max": 34.507102538928805,
+        "mse": 1.4276374017217471e-05,
+        "max_abs": 0.3198142424225807
+      },
+      "sr_latent": {
+        "rel_l2": 0.0062316702428844425
+      },
+      "vae_enc_latent": {
+        "rel_l2": 0.0009212195694332981
+      },
+      "dino_layer17": {
+        "rel_l2": 0.022985336022962433
+      },
+      "dino_z_ca": {
+        "rel_l2": 0.018315791572364362
+      }
+    },
+    "w4a8": {
+      "definition": "ConvRot H256 INT4 weights (group-64 along IC, absmax/7) + dynamic H256 INT8 activations; VAE conv F16 as shipped",
+      "seconds": 558.0,
+      "rel_l2": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0009212195694332981,
+        "dino_input_448": 0.0,
+        "dino_layer17": 0.18861223666003313,
+        "dino_z_ca": 0.14128435305478332,
+        "noise_z": 0.0,
+        "dit_u_out": 0.026070346348654606,
+        "sr_latent": 0.04919845400935008,
+        "vae_dec_rgb": 0.04876650723166117
+      },
+      "max_abs": {
+        "lq_rgb": 0.0,
+        "vae_enc_latent": 0.0043984055519104,
+        "dino_input_448": 0.0,
+        "dino_layer17": 9.215774536132812,
+        "dino_z_ca": 0.3183938264846802,
+        "noise_z": 0.0,
+        "dit_u_out": 0.22259366512298584,
+        "sr_latent": 0.22259366512298584,
+        "vae_dec_rgb": 1.3514598608016968
+      },
+      "dit_u_out": {
+        "rel_l2": 0.026070346348654606
+      },
+      "vae_dec_rgb": {
+        "rel_l2": 0.04876650723166117,
+        "psnr_db": 34.72932023395517,
+        "ssim": 0.9634944031289336,
+        "delta_e2000_mean": 0.7111696931108769,
+        "delta_e2000_max": 62.130275678423146,
+        "delta_e76_mean": 1.2578351608328018,
+        "delta_e76_max": 70.28261402333597,
+        "mse": 0.0003365642449334697,
+        "max_abs": 0.6757299304008484
+      },
+      "sr_latent": {
+        "rel_l2": 0.04919845400935008
+      },
+      "vae_enc_latent": {
+        "rel_l2": 0.0009212195694332981
+      },
+      "dino_layer17": {
+        "rel_l2": 0.18861223666003313
+      },
+      "dino_z_ca": {
+        "rel_l2": 0.14128435305478332
+      }
+    }
+  },
+  "export_check": {
+    "w8a8": {
+      "path": "/Users/ffrappo/Models/vosr2-w8a8/vosr2_w8a8_convrot.safetensors",
+      "file_bytes": 1792492044,
+      "sha256": "cfb8aa9791d830dc94da96b62ffd4634430fb0021f74811020e6cef23cb3a6fb",
+      "n_tensors_in_file": 1687,
+      "n_expected": 1361,
+      "n_heavy": 326,
+      "n_checked": 1361,
+      "n_exact": 1361,
+      "all_exact": true,
+      "missing": [],
+      "extra": [],
+      "worst_abs_diff": 0.0,
+      "worst_tensor": ""
+    },
+    "fp16": {
+      "path": "/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors",
+      "file_bytes": 3385844236,
+      "sha256": "0df8f4008afe731d2dcc4417a100c2176b268529b02e6165b5297d441881695d",
+      "n_tensors_in_file": 1361,
+      "n_expected": 1361,
+      "n_heavy": 326,
+      "n_checked": 1361,
+      "n_exact": 1361,
+      "all_exact": true,
+      "missing": [],
+      "extra": [],
+      "worst_abs_diff": 0.0,
+      "worst_tensor": ""
+    }
+  },
+  "tensor_layout": {
+    "3x3_conv": "[9, OC, IC] tap-major (ky*3+kx)",
+    "1x1_conv": "[OC, IC]",
+    "rmsnorm2d_gamma": "[C] (was [C,1,1])",
+    "int8_weight": "[OC, IC] I8 + <name>_scale [OC] F32 in the H256-rotated basis",
+    "alignment": "data section starts on a 16384-byte boundary, every tensor 256-byte aligned"
+  }
+}

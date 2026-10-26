@@ -1,0 +1,13 @@
+build/*
+!build/test_ref/
+build/test_ref/*
+!build/test_ref/README.md
+!build/test_ref/changes.md
+!build/test_ref/benchmark_report.json
+!build/test_ref/tile_overlap_77_vs_96.json
+!build/test_ref/export_report.json
+!build/test_ref/quant_eval.json
+*.o
+*.air
+__pycache__/
+*.pyc
