@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Builds build/vosr.metallib (shaders/*.metal) and build/vosr-native
+# (src/*.cpp, src/*.mm, tools/main.mm).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD="$ROOT/build"
+mkdir -p "$BUILD"
+
+METAL_STD="${METAL_STD:-metal4.1}"
+METAL_FLAGS=(-std="$METAL_STD" -O3 -ffast-math -I "$ROOT/shaders")
+CXXFLAGS=(-std=c++17 -O3 -fno-math-errno -Wall -Wextra -Wno-unused-parameter
+          -I "$ROOT/src" -I "$ROOT/tools")
+OBJCXXFLAGS=("${CXXFLAGS[@]}" -fobjc-arc)
+LDFLAGS=(-framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO
+         -framework Accelerate -framework CoreFoundation)
+
+# ---- shaders ----
+shopt -s nullglob
+metals=("$ROOT"/shaders/*.metal)
+shopt -u nullglob
+if [ ${#metals[@]} -eq 0 ]; then
+  echo "build.sh: no shaders/*.metal found" >&2
+  exit 1
+fi
+
+airs=()
+for f in "${metals[@]}"; do
+  air="$BUILD/$(basename "${f%.metal}").air"
+  xcrun -sdk macosx metal "${METAL_FLAGS[@]}" -c "$f" -o "$air"
+  airs+=("$air")
+done
+xcrun -sdk macosx metallib "${airs[@]}" -o "$BUILD/vosr.metallib"
+echo "built $BUILD/vosr.metallib (${#airs[@]} shader modules)"
+
+# ---- host ----
+objs=()
+for f in "$ROOT"/src/*.cpp; do
+  o="$BUILD/$(basename "${f%.cpp}").o"
+  clang++ "${CXXFLAGS[@]}" -c "$f" -o "$o"
+  objs+=("$o")
+done
+for f in "$ROOT"/src/*.mm; do
+  o="$BUILD/$(basename "${f%.mm}").o"
+  clang++ "${OBJCXXFLAGS[@]}" -c "$f" -o "$o"
+  objs+=("$o")
+done
+for f in "$ROOT"/tools/*.mm; do
+  o="$BUILD/$(basename "${f%.mm}").o"
+  clang++ "${OBJCXXFLAGS[@]}" -c "$f" -o "$o"
+  objs+=("$o")
+done
+clang++ "${objs[@]}" "${LDFLAGS[@]}" -o "$BUILD/vosr-native"
+echo "built $BUILD/vosr-native"
