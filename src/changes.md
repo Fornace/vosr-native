@@ -140,6 +140,25 @@ Filter choice on the 24 bpp input at 4K: SUB 757, AVG 810, UP 825, PAETH 862, NO
 
 Wavelet stage, minimum over reps, GPU lock held: 15.4 -> 9.4 ms at 2K, 75.8 -> 37.4 ms at 4K.
 
+## Change 5 (`src/pipeline.mm`): a 1:1 resize is the identity, so it is not run
+
+At `upscale=1` the working resolution equals the input resolution, and a PIL-bicubic resample at
+1:1 is an identity mapping: the source coordinate of output pixel `p` is exactly `p`, so the
+16-tap kernel degenerates to the weights `[0, 0, 1, 0]`. The pass still swept the whole image
+(16 taps per output sample), uploaded it and read it back. `same_size` now skips the pass, the
+decoded pixels become the working image directly, and the wavelet stage uploads them once if it
+needs them device-resident. The pad path reuses the same buffer, and the resample still runs
+unchanged for `upscale >= 2`.
+
+| case, 3 interleaved pairs | stage | before | after | |
+|---|---|---|---|---|
+| 5056x3392, `upscale 1` | `resize` (decode + resample) | 544.7 ms | 279.5 ms | -49% |
+
+What is left in that stage is the ImageIO JPEG decode of a 17 Mpx image. Output is bit-identical,
+checked three ways: `shasum` of the PNG against the previous binary at 512x512, at 2048x2048
+(`upscale 2`, the resample branch) and at 320x320 (which takes the padding path), and the parity
+taps, where `lq_rgb` stays exact and `vae_enc_latent` stays 8.766e-04.
+
 ## End to end (interleaved pairs, GPU lock held, medians of the per-rep ratio)
 
 **The host-pipeline changes alone** (`eb2212f` vs `eb2212f` + `src/pipeline.mm` and the
