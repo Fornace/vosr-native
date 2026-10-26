@@ -309,6 +309,75 @@ kernel void kernel_vae_conv2d_tensor_3x3(
 
 // Coalesced 3D-grid conv for IC = 3 (encoder.conv_in) or OC = 3 (decoder.conv_out):
 // reads tap-major F16 weights wt [9][OC][IC] directly. Grid (ceil(OW/256), OH, OC), threads (256, 1, 1).
+//
+// IC = 3: the launch gives this kernel one threadgroup per output channel, so each of the OC
+// groups re-reads the whole 3x3x3 input neighbourhood and stages one 27 value weight row: 27 * OC
+// scalar input loads per output pixel, which measured 0.34 TMAC/s. At IC = 3 the 27 taps fit in
+// registers, so one thread can hold them and accumulate every output channel: 27 input loads per
+// pixel instead of 27 * OC. The chunk's weight rows are staged with the output channel contiguous
+// so a tap costs one float4 load and OCC FMAs. OCC is a register budget, not a tile: measured
+// interleaved on the real 512x512 3 -> 96 shape, OCC = 4 is 3.9x the old kernel (0.589 vs 2.279 ms
+// under the GPU lock, 0.496 vs 1.898 ms quiet), OCC = 8 is 1.4x, and 12/16/32 spill and end up
+// slower than the original. Only the z = 0 threadgroups run; the rest return before any barrier is
+// taken, so the barriers below are uniform within every live threadgroup.
+template <short OCC>
+static inline void vae_conv2d_ic3_all_oc(
+        constant KArgsVaeConv2d & p, device const half * wt, device const half * xp,
+        device float * dst, device const float * bias, device const float * residual,
+        int ow, int oh, ushort tid, threadgroup float * sw, threadgroup float4 * sw4) {
+    constexpr int OCC4 = OCC / 4;
+    const int PW = p.IW + p.pad_left + p.pad_right;
+    const int PH = p.IH + p.pad_top + p.pad_bottom;
+    const ulong splane = ulong(PH) * PW;
+    const ulong oplane = ulong(p.OH) * p.OW;
+    device const half * rb = xp + ulong(oh * p.stride) * PW + ow * p.stride;
+    const ulong pix = ulong(oh) * p.OW + ow;
+    for (int oc0 = 0; oc0 < p.OC; oc0 += OCC) {
+        for (int i = int(tid); i < 27 * OCC; i += 256) {
+            const int t = i / OCC;              // t = tap * 3 + ic
+            const int j = i - t * OCC;
+            const int oc = oc0 + j;
+            if (oc < p.OC) {
+                const int tap = t / 3;
+                sw[i] = float(wt[(ulong(tap) * p.OC + oc) * 3 + (t - tap * 3)]);
+            } else {
+                sw[i] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float acc[OCC];
+        FOR_UNROLL (int j = 0; j < OCC; ++j) {
+            const int oc = oc0 + j;
+            acc[j] = (p.has_bias != 0 && oc < p.OC) ? bias[oc] : 0.0f;
+        }
+        FOR_UNROLL (int ky = 0; ky < 3; ++ky)
+            FOR_UNROLL (int kx = 0; kx < 3; ++kx) {
+                device const half * s = rb + ulong(ky) * PW + kx;
+                FOR_UNROLL (int ic = 0; ic < 3; ++ic) {
+                    const float v = float(s[ulong(ic) * splane]);
+                    const int t = (ky * 3 + kx) * 3 + ic;
+                    FOR_UNROLL (int k = 0; k < OCC4; ++k) {
+                        const float4 w4 = sw4[t * OCC4 + k];
+                        acc[k * 4 + 0] += v * w4.x;
+                        acc[k * 4 + 1] += v * w4.y;
+                        acc[k * 4 + 2] += v * w4.z;
+                        acc[k * 4 + 3] += v * w4.w;
+                    }
+                }
+            }
+        FOR_UNROLL (int j = 0; j < OCC; ++j) {
+            const int oc = oc0 + j;
+            if (oc >= p.OC) continue;
+            const ulong idx = ulong(oc) * oplane + pix;
+            float v = acc[j];
+            if (p.has_residual) v += residual[idx];
+            if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
+            dst[idx] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // before the next chunk re-stages sw
+    }
+}
+
 kernel void kernel_vae_conv2d_small_oc(
         constant KArgsVaeConv2d & p [[buffer(0)]],
         device const half * wt [[buffer(1)]],
@@ -319,8 +388,19 @@ kernel void kernel_vae_conv2d_small_oc(
         uint3 gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     // The 9 * IC taps of row oc are re-read by all 256 threads: stage them once per threadgroup.
+    // Declared as float4 so the IC = 3 path below can read it 16 B at a time; 27 * 32 floats.
     constexpr int MAX_SW = 9 * 96;
-    threadgroup float sw[MAX_SW];
+    threadgroup float4 sw4[MAX_SW / 4];
+    threadgroup float * sw = (threadgroup float *) sw4;
+
+    if (p.IC == 3 && p.OC <= 128) {
+        if (int(gid.z) != 0) return;
+        const int ow3 = int(gid.x) * 256 + int(tid);
+        const int oh3 = int(gid.y);
+        if (ow3 >= p.OW || oh3 >= p.OH) return;
+        vae_conv2d_ic3_all_oc<4>(p, wt, xp, dst, bias, residual, ow3, oh3, tid, sw, sw4);
+        return;
+    }
 
     const int PW = p.IW + p.pad_left + p.pad_right;
     const int PH = p.IH + p.pad_top + p.pad_bottom;

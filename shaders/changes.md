@@ -24,14 +24,42 @@ Two caveats that shaped the numbers reported here:
 
 ## Findings
 
-### 1. `kernel_vae_conv2d_small_oc` with IC = 3 is three orders of magnitude off peak
+### 1. `kernel_vae_conv2d_small_oc` with IC = 3: one threadgroup per output channel, now fixed
 Grid `(ceil(OW/256), OH, OC)` gives one output channel per threadgroup, so the 3x3x3 input
 neighbourhood is re-read for every one of the 96 output channels, and each of the 27 taps is a
 separate scalar `half` load with a plane-sized stride (`PH*PW`) between taps of different channels.
-679 M MAC (512x512x96x3x3x3) take ~2.0 ms, i.e. 0.34 TMAC/s, against ~7 TMAC/s of FP32 FMA
-throughput. Every output channel per thread would remove the 96-fold re-read (96 accumulators, 27
-input values, weights broadcast from threadgroup memory), which is roughly 11x fewer instructions.
-Not implemented here; it is a self-contained rewrite of one kernel and no other shape uses it.
+679 M MAC (512x512x96x3x3x3) took ~1.9 ms, i.e. 0.72 TMAC/s.
+
+Fixed in this change (`vae_conv2d_ic3_all_oc`). At IC = 3 the 27 taps fit in registers, so a thread
+can hold them and accumulate every output channel from them: 27 input loads per output pixel
+instead of 27 * OC. The chunk's weight rows are staged in threadgroup memory with the output channel
+contiguous, so a tap is one `float4` load and OCC FMAs. `OCC` is a register budget, not a tile, and
+the sweep is the whole story:
+
+| OCC | 512x512 3 -> 96 | vs old |
+|---|---|---|
+| old (1 channel/group) | 1.881 ms | 1.00x |
+| 32 | 6.667 | 0.28x |
+| 16 | 3.394 | 0.55x |
+| 8 | 1.360 | 1.38x |
+| **4** | **0.492** | **3.82x** |
+
+Above OCC = 8 the accumulator array spills and the kernel degrades below the original; the
+scratch A/B (`~/works/scratch/vosr-bench/ic3.mm`, both kernels in one metallib, alternating batches
+in one command queue, min of 20 dispatches over 6 rounds) reproduces 3.82 to 3.87x across runs,
+locked and unlocked, while the machine was otherwise saturated. Output is **bit identical** to the
+old kernel (max |difference| 0.0 over 25.2 M outputs on random weights and inputs), and the
+pipeline's `vae_enc_latent` rel-L2 is unchanged to all printed digits (8.7717e-4).
+
+At 0.492 ms the kernel writes 100.7 MB (96 x 512 x 512 f32) in 0.492 ms = 205 GB/s, which is the
+store bandwidth of this GPU, so it is now at its floor. The remaining 12% is the grid: it still
+launches OC = 96 z-groups and 95 of them return immediately (0.434 ms with `gz = 1`), which needs a
+host change of one line and was left out to keep this change shader-only.
+
+End-to-end in-pipeline attribution could not be used for this one: while measuring, an unrelated
+job saturated the GPU and `kernel_vae_mid_attn`, which takes 3.5 ms quiet, reported 34 to 44 ms, so
+per-dispatch pipeline numbers were 25 to 58 ms for both variants of this kernel. The isolated A/B
+above is the evidence.
 
 ### 2. The 3x3 tensor conv is bound by TN = 64 and by the tile row count, not by the tap loop
 Measured min GPU time, one dispatch (X, `-u 1` unless noted):
@@ -141,6 +169,11 @@ which is 9% of the pipeline.
 
 `shaders/vae_ops.metal`
 
+* new `vae_conv2d_ic3_all_oc<OCC>` and an `IC == 3 && OC <= 128` branch in
+  `kernel_vae_conv2d_small_oc` (finding 1): every output channel accumulated per thread, OCC = 4,
+  bit identical output, 3.8x. Same kernel name, buffers, `KArgsVaeConv2d` and grid, so no host
+  change. `sw` is now declared as `float4[216]` (same 3456 B) so the hot loop can read it 16 B at a
+  time; the OC = 3 / IC = 96 path is untouched.
 * `kernel_vae_mid_attn`: one score store, two reads and one P store per key block instead of one
   store, two read-modify-writes and one store; `tmp` aliases `sp`; `sacc` not zeroed. Grid, thread
   count and `KArgsVaeAttn` unchanged.
@@ -180,8 +213,9 @@ Both modules compile clean with `xcrun -sdk macosx metal -std=metal4.1 -O3 -ffas
 
 ## Not done here
 
-* `kernel_vae_conv2d_small_oc` IC = 3 rewrite (finding 1). Biggest single remaining win in the VAE
-  path, ~2.0 ms of a 214 ms 512 tile.
+* Dispatch `kernel_vae_conv2d_small_oc` with `gz = 1` when `IC == 3 && OC <= 128` (finding 1): the
+  kernel is already at its store bandwidth floor, but 95 of the 96 z-groups return immediately, and
+  dropping them is worth 12% of what is left (0.434 vs 0.492 ms). Needs `src/vae.cpp`.
 * Threadgroup double buffering for the 3x3 conv operands (finding 2), which is the only way past
   ~48 TF/s on that kernel.
 * F16 Q/K/V staging for `kernel_vae_mid_attn`. The kernel is at 13.9 TF/s of F32 tensor throughput;
