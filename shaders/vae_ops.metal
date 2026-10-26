@@ -68,43 +68,47 @@ static inline float vae_rms_scale(float ss, int C) {
     return 1.0f / max(sqrt(ms), 1e-12f / sqrt(float(C)));
 }
 
-// 256 threads = 4 rows x 64 columns of the padded output per threadgroup, one thread per pixel.
-// Every warp reads (and writes) 32 consecutive columns of one channel plane, so the F32 load and
-// the F16 store are both contiguous 128 B transactions; the channel loop runs twice, once for the
-// sum of squares and once for the normalised write, instead of staging C floats per pixel.
-// Grid: (ceil(PW / 64), ceil(PH / 4), 1), threads (256, 1, 1).
+// 8 simdgroups per threadgroup (tx=256), 1 simdgroup (32 lanes) per pixel (y, x).
+// Grid: (ceil(PW / 8), PH, 1), threads (256, 1, 1).
 kernel void kernel_vae_rmsnorm_silu_pad_f16(
         constant KArgsVaeNormPad & p [[buffer(0)]],
         device const float * src [[buffer(1)]],
         device const float * gamma [[buffer(2)]],
         device half * dst_pad [[buffer(3)]],
         uint2 gid [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int TW = 64;   // columns per threadgroup
-    constexpr int TH = 4;    // rows per threadgroup
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
     const int PH = p.H + p.pad_top + p.pad_bottom;
     const int PW = p.W + p.pad_left + p.pad_right;
-    const int x = int(gid.x) * TW + (int(tid) & (TW - 1));
-    const int py = int(gid.y) * TH + (int(tid) >> 6);
-    if (x >= PW || py >= PH) return;
-    const ulong dplane = ulong(PH) * PW;
-    device half * dcol = dst_pad + ulong(py) * PW + x;
+    const int x = int(gid.x) * 8 + int(sg);
+    if (x >= PW) return;
+    const int py = int(gid.y);
     const int y = py - p.pad_top;
     const int sx = x - p.pad_left;
+    const ulong dplane = ulong(PH) * PW;
+    device half * dcol = dst_pad + ulong(py) * PW + x;
     if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
-        for (int c = 0; c < p.C; ++c) dcol[ulong(c) * dplane] = (half) 0.0f;
+        for (int c = int(lane); c < p.C; c += 32) {
+            dcol[ulong(c) * dplane] = (half) 0.0f;
+        }
         return;
     }
     const ulong splane = ulong(p.H) * p.W;
-    device const float * scol = src + ulong(y) * p.W + sx;
+    const ulong off = ulong(y) * p.W + sx;
+    float vals[12];
     float ss = 0.0f;
-    for (int c = 0; c < p.C; ++c) {
-        const float v = scol[ulong(c) * splane];
+    const int n_iters = p.C >> 5;
+    for (int i = 0; i < n_iters; ++i) {
+        const int c = (i << 5) + int(lane);
+        const float v = src[ulong(c) * splane + off];
+        vals[i] = v;
         ss += v * v;
     }
+    ss = simd_sum(ss);
     const float scale = vae_rms_scale(ss, p.C);
-    for (int c = 0; c < p.C; ++c) {
-        float v = scol[ulong(c) * splane] * scale * gamma[c];
+    for (int i = 0; i < n_iters; ++i) {
+        const int c = (i << 5) + int(lane);
+        float v = vals[i] * scale * gamma[c];
         if (p.apply_silu) v = v / (1.0f + exp(-v));
         dcol[ulong(c) * dplane] = (half) v;
     }
