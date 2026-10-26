@@ -230,6 +230,17 @@ void run_rmsnorm_pad(gpu::Device& dev, int C, int H, int W, const void* gamma, b
     p.apply_silu = silu ? 1 : 0;
     const int PH = H + pt + pb;
     const int PW = W + pl + pr;
+    // Two thread mappings for the same maths. The coalesced one (one thread per pixel, 4 rows x 64
+    // columns per threadgroup) is 4.4x faster at C=96 512x512 and 2.4x at C=192 256x256 because a
+    // warp then reads and writes 32 consecutive columns of one channel plane; at C=384 64x64 the
+    // per-pixel simdgroup form is 3.7x faster because it keeps a whole warp on one pixel. Numbers
+    // and the shapes they were taken on: shaders/changes.md.
+    if ((int64_t)H * W >= 65536) {
+        dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16_coal", (uint32_t)((PW + 63) / 64),
+                     (uint32_t)((PH + 3) / 4), 1, 256, 1, 1, &p, sizeof(p),
+                     {src, gamma, dst_pad_f16});
+        return;
+    }
     dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16", (uint32_t)((PW + 7) / 8), (uint32_t)PH, 1,
                  256, 1, 1, &p, sizeof(p), {src, gamma, dst_pad_f16});
 }

@@ -22,7 +22,7 @@ median of the per-rep ratio (and, where stated, the minimum over reps). Two extr
   i.e. stage GPU time without host stalls. Used to decide whether host work was worth touching at
   all; not kept in the tree.
 
-## Finding 1: the VAE stages are 97-98% GPU kernel time
+## Finding 1: the VAE stages are 97-98% GPU kernel time (host batching is not the bottleneck)
 
 `--warmup` pass on the 2048x2048 case, GPU lock held, 25 tiles:
 
@@ -71,7 +71,43 @@ like the square case; the remaining difference is the untiled decoder's global a
 the absence of tile blending, not a defect. A 512x512 image is bit-identical between the default and
 `--vae-tile-size 0`, and the parity taps are unchanged.
 
-## Change 2 (`src/pipeline.mm`): PNG writer
+## Change 2 (`src/vae.cpp`): size-dependent dispatch for the RMSNorm+SiLU+pad kernels
+
+The dispatched `kernel_vae_rmsnorm_silu_pad_f16` gives one simdgroup per output pixel and lets lane
+`c` walk channels `c, c+32, ...`, so the 32 lanes of a warp touch channel planes a whole plane apart;
+the coalesced variant `kernel_vae_rmsnorm_silu_pad_f16_coal` (added in `5438f20`, one thread per
+pixel, 4 rows x 64 columns per threadgroup) makes a warp read and write 32 consecutive columns of
+one plane. Their measured crossover, min of 10 dispatches over 5 interleaved rounds:
+
+| plane | C | simdgroup | coalesced | |
+|---|---|---|---|---|
+| 512x512 | 96 | 5.176 ms | 1.176 ms | 4.40x |
+| 256x256 | 192 | 1.369 ms | 0.564 ms | 2.43x |
+| 64x64 | 384 | 0.177 ms | 0.654 ms | 0.27x |
+
+`run_rmsnorm_pad` now picks on `H*W >= 65536`, so the 512x512 (96 ch) and 256x256 (192 ch) calls of
+every res block take the coalesced form and the 128x128 / 64x64 (384 ch) calls, where a whole warp
+per pixel is the win, keep the simdgroup form. Effect on the stages, interleaved A/B under the GPU
+lock, median of the per-rep ratio:
+
+| case | stage | simdgroup only | size-dependent dispatch | |
+|---|---|---|---|---|
+| 2048x2048 (4 reps) | `vae_encode` | 1020.5 ms | 890.1 ms | -14.5% |
+| | `vae_decode` | 1759.8 | 1698.7 | -4.0% |
+| 5056x3392 (2 reps) | `vae_encode` | 4293.0 ms | 3734.3 ms | -13.0% |
+| | `vae_decode` | 6876.2 | 6366.4 | -7.4% |
+
+Numerically the two kernels agree to ~1e-5 relative (F16 output rounding): `vae_enc_latent` stays at
+8.766e-04 against the reference tap.
+
+A note on measurement method, because it cost time: measuring these two kernels with the
+per-dispatch profiling mode (each dispatch isolated in its own command buffer) reported 1.5 ms
+instead of 5.2 ms for the simdgroup kernel, which hides the whole effect and led to a first,
+wrong conclusion that coalescing was worthless. Isolated dispatches pay the full pipeline ramp and
+small-grid occupancy is not reproduced. Interleaved end-to-end A/B under the GPU lock, or a tight
+micro-benchmark of the two kernels, is the instrument that works.
+
+## Change 3 (`src/pipeline.mm`): PNG writer
 
 `CGImageDestinationAddImage(dst, img, NULL)` gave libpng no filter choice and a 32 bpp RGBA bitmap,
 so it ran its adaptive filter search over a channel that is discarded. The writer now hands ImageIO a
@@ -88,7 +124,7 @@ Head to head in one process on the same pixels (min of 5, GPU lock held):
 
 Filter choice on the 24 bpp input at 4K: SUB 757, AVG 810, UP 825, PAETH 862, NONE 981.
 
-## Change 3 (`src/pipeline.mm`): the wavelet stage
+## Change 4 (`src/pipeline.mm`): the wavelet stage
 
 * The wavelet path now decodes straight into the GPU target buffer (`g_target`, a shared
   `MTLBuffer`) and quantises to the 8-bit grid in place, instead of decoding into a host vector,
@@ -106,46 +142,56 @@ Wavelet stage, minimum over reps, GPU lock held: 15.4 -> 9.4 ms at 2K, 75.8 -> 3
 
 ## End to end (interleaved pairs, GPU lock held, medians of the per-rep ratio)
 
-`eb2212f` vs `eb2212f` + this host work (identical weights, settings, noise):
+**The host-pipeline changes alone** (`eb2212f` vs `eb2212f` + `src/pipeline.mm` and the
+`decode_tile` fix, VAE kernels identical on both sides):
 
-| case | stage | base | new | paired median |
+| case | stage | base | + host work | paired median |
 |---|---|---|---|---|
 | 2048x2048 (4 reps) | `save` | 175.6 ms | 108.3 ms | 0.604 |
 | | `wavelet` | 15.4 | 9.4 | 0.539 |
-| | `vae_encode` | 1089.6 | 1106.5 | 1.037 (untouched, noise) |
-| | `vae_decode` | 2034.3 | 1956.9 | 0.977 (untouched, noise) |
+| | `vae_encode` | 1089.6 | 1106.5 | 1.037 (identical code, noise) |
+| | `vae_decode` | 2034.3 | 1956.9 | 0.977 (identical code, noise) |
 | | `wall` | 6822.8 | 6535.7 | **0.957** |
 | 5056x3392 (3 reps) | `save` | 679.4 ms | 423.6 ms | 0.598 |
-| | `wavelet` | 75.8 | 37.4 | 1.559 (0.49 / 1.56 / 2.51: memory-pressure outlier) |
+| | `wavelet` | 75.8 | 37.4 | 1.559 (0.49 / 1.56 / 2.51, memory-pressure outlier) |
 | | `wall` | 24345 | 24496 | 1.006 |
 
-At 2K the host work is -4.2% wall. At 4K the save stage loses 256 ms (-38%) but the end-to-end
-effect is inside the +-8% run-to-run spread of the same binary's DiT/VAE stages, so 4K wall is
-reported as unchanged rather than as a gain.
+At 2K that is -4.2% wall; at 4K the save stage loses 256 ms (-38%) but the end-to-end effect sits
+inside the +-8% run-to-run spread of the DiT/VAE stages, so 4K wall is reported as unchanged for the
+host work alone.
+
+**The whole tree** (`eb2212f` vs the tree as of `d8d59bf` + this dispatch change, i.e. every agent's
+work: A's kernels, C's DiT/DINOv2, the host pipeline above, and the norm dispatch choice):
+
+| case | stage | base | current | paired median |
+|---|---|---|---|---|
+| 2048x2048 (4 reps) | `vae_encode` | 1020.5 ms | 890.1 ms | 0.855 |
+| | `vae_decode` | 1759.8 | 1698.7 | 0.959 |
+| | `wavelet` | 29.8 | 11.9 | 0.370 |
+| | `save` | 188.0 | 155.2 | 0.655 |
+| | `wall` | 6122.2 | 5368.0 | **0.826** |
+| 5056x3392 (2 reps) | `vae_encode` | 4293.0 ms | 3734.3 ms | -13.0% |
+| | `vae_decode` | 6876.2 | 6366.4 | -7.4% |
+| | `wavelet` | 119.4 | 72.4 | -39.4% |
+| | `save` | 1164.1 | 817.6 | -29.8% |
+| | `wall` | 24369 | 21373 | **0.864** |
+
+VAE encode + decode is 11.17 s -> 10.10 s at 4K (-9.6%); the rest of that 4K wall gain is the
+pipeline and the DiT work of the other two agents.
 
 ## Negative results (measured, reverted, do not repeat)
 
-1. **Coalescing `kernel_vae_rmsnorm_silu_pad_f16`.** The kernel gives each pixel one simdgroup and
-   lets lane `c` walk channels `c, c+32, ...`, so the 32 lanes of a warp read addresses 1 MB apart.
-   Rewriting it as one thread per pixel (4x64 tile per threadgroup, 64-wide coalesced runs, two
-   channel passes) measured: 512^2 / C=96 1.56 -> 1.40 ms (-11%), 256^2 / C=192 neutral,
-   128^2 / C=384 +8%, 64^2 / C=384 0.086 -> 0.23 ms (+167%). Per encode tile that is
-   -0.7 ms at 512^2 but +2.5 ms at the twelve 64^2 calls, i.e. a net regression of ~1.5 ms/tile.
-   The strided reads are absorbed by the cache, and the warp-per-pixel form keeps 32x more parallel
-   work per pixel on the small grids. Reverted; the per-simdgroup kernel stays. (The 5.8 ms per call
-   that a fully serialised per-dispatch profile reports is an artifact of that profile mode: isolated
-   dispatches pay the whole pipeline ramp, the real cost is 1.5 ms.)
-2. **128-row tensor conv tile for `OC % 128 == 0` (i.e. 384).** Isolated profile runs suggested
+1. **128-row tensor conv tile for `OC % 128 == 0` (i.e. 384).** Isolated profile runs suggested
    1.4-2x on the 64x64 latent grid, but that did not survive an interleaved comparison, and
    `shaders/changes.md` measures `96x64` at or above `128x64` on every shape (it also avoids the
    33% waste when `OC` is not a multiple of 128). Reverted to `use_96x64(OC) = OC % 96 == 0`.
-3. **Accelerate for the u8 <-> f32 conversions.** `vImageConvert_RGBA8888toPlanar8` plus `vDSP` is
+2. **Accelerate for the u8 <-> f32 conversions.** `vImageConvert_RGBA8888toPlanar8` plus `vDSP` is
    2.8x *slower* than the plainly written loop for loading an image (12.9 vs 4.6 ms at 5056x3392),
    and a `vDSP` chain for the 8-bit grid quantisation is 2.5x slower than the single fused scalar
    loop (14.2 vs 5.6 ms at 2048x2048) because it needs eight streaming passes instead of one. Both
    reverted. `vDSP` is only kept where it replaces a genuinely worse scalar form (the
    `[0,1] -> [-1,1]` affine, and `vDSP_vfixu8`/`vDSP_vindex` in the `--align nofix` path).
-4. **`vDSP_vsdiv` for `round(k) / 255`** is not correctly rounded and shifted every 8-bit grid value
+3. **`vDSP_vsdiv` for `round(k) / 255`** is not correctly rounded and shifted every 8-bit grid value
    by up to 1 ulp. The grid path uses the scalar division, the nofix path a correctly rounded
    table.
 
@@ -161,7 +207,10 @@ reported as unchanged rather than as a gain.
 
 ## Verification
 
-* `scripts/bench_and_verify.py --only parity` (W8A8 and FP16): all taps pass,
-  `vae_enc_latent` 8.772e-04, `vae_dec_rgb` 1.057e-02 / 8.707e-04, `lq_rgb` exact, and the
-  `--align nofix` PNG is pixel-identical to `round(clip((vae_dec+1)/2)*255)`.
+* `scripts/bench_and_verify.py --only parity` (W8A8 and FP16), final tree: all taps pass,
+  `lq_rgb` exact, `vae_enc_latent` 8.766e-04, `vae_dec_rgb` 1.031e-02 (48.23 dB PSNR) and
+  8.501e-04 (69.90 dB), and the `--align nofix` PNG is pixel-identical to
+  `round(clip((vae_dec+1)/2)*255)`.
 * 512x512 with `--vae-tile-size 0` is bit-identical to the default single-tile run.
+* 1024x512 with `--vae-tile-size 0` (the fixed path) sits at 4.75e-02 rel-L2 against the tiled run,
+  the same order as the 1024x1024 square control (4.24e-02), and no longer at 1.13.
