@@ -151,6 +151,9 @@ bool load_image_rgb(const std::string& path, std::vector<float>& rgb, int& w, in
         w = (int)iw;
         h = (int)ih;
         rgb.assign((size_t)3 * w * h, 0.0f);
+        // The plain loop beats vImageConvert_RGBA8888toPlanar8 plus vDSP by 2.8x here (4.6 ms vs
+        // 12.9 ms for 5056x3392): this is a streaming pattern clang vectorises well, while the
+        // Accelerate path pays for its own tiling and threads.
         for (int c = 0; c < 3; ++c) {
             float* dst = rgb.data() + (size_t)c * w * h;
             for (int y = 0; y < h; ++y) {
@@ -555,8 +558,10 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         // ---- output pixels ----
         dev.set_profile_label("image");
         t_stage = now_ms();
-        std::vector<uint8_t> rgb((size_t)3 * opix, 0);
-        vImage_Buffer dst_buf{rgb.data(), (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)3 * Ow};
+        static std::vector<uint8_t> s_rgb_out;
+        s_rgb_out.resize((size_t)3 * opix);
+        uint8_t* rgb = s_rgb_out.data();
+        vImage_Buffer dst_buf{rgb, (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)3 * Ow};
         if (opt.cfg.wavelet_fix) {
             gpu::Buf& g_wsrc = ensure(s_wsrc, sizeof(float) * 3 * opix);
             gpu::Buf& g_tmp_t = ensure(s_tmp_t, sizeof(float) * 3 * opix);
@@ -569,14 +574,15 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
             }
             for (int c = 0; c < 3; ++c) quantise_to_8bit_grid(sr_rgb + (size_t)c * opix, opix);
             KArgsWavelet wv{3, Oh, Ow, 0};
+            // the wavelet source is the working image itself unless it had to be resized
+            void* wsrc = lq_gpu->p;
             dev.begin();
             if (Wt != Ow || Ht != Oh) {
                 run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, lq_gpu->p, g_wsrc.p);
-            } else {
-                memcpy(g_wsrc.p, lq_gpu->p, sizeof(float) * 3 * opix);
+                wsrc = g_wsrc.p;
             }
             dev.dispatch("kernel_wavelet_blur_h", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv, sizeof(wv),
-                         {g_target->p, g_wsrc.p, g_tmp_t.p, g_tmp_s.p});
+                         {g_target->p, wsrc, g_tmp_t.p, g_tmp_s.p});
             dev.dispatch("kernel_wavelet_blur_v_combine", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv,
                          sizeof(wv),
                          {g_tmp_t.p, g_tmp_s.p, g_target->p, g_out.p, g_rgba.p});
@@ -611,13 +617,13 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         const int keep_h = lh0 * AE_FACTOR;
         int out_w = Ow, out_h = Oh;
         std::vector<uint8_t> cropped;
-        const uint8_t* out_px = rgb.data();
+        const uint8_t* out_px = rgb;
         if (keep_w != Ow || keep_h != Oh) {
             out_w = std::min(keep_w, Ow);
             out_h = std::min(keep_h, Oh);
             cropped.assign((size_t)3 * out_w * out_h, 0);
             for (int y = 0; y < out_h; ++y) {
-                memcpy(cropped.data() + (size_t)y * out_w * 3, rgb.data() + (size_t)y * Ow * 3,
+                memcpy(cropped.data() + (size_t)y * out_w * 3, rgb + (size_t)y * Ow * 3,
                        (size_t)out_w * 3);
             }
             out_px = cropped.data();

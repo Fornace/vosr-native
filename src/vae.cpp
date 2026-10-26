@@ -573,17 +573,17 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
 }
 
 // ---------------------------------------------------------------------------
-// one decoder tile: s.in ([16][lt][lt] f32) -> s.out ([3][8lt][8lt] f32)
+// one decoder tile: s.in ([16][lt][lw] f32) -> s.out ([3][8lt][8lw] f32)
 // ---------------------------------------------------------------------------
 
-void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int lt) {
+void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int lt, int lw_tile) {
     float* A = s.curf();
     float* B = s.nxtf();
     float* T = s.tmpf();
     float* S = s.skipf();
     void* xp = s.xpp();
 
-    int h = lt, wd = lt;
+    int h = lt, wd = lw_tile;
 
     // post_quant_conv (1x1 16 -> 16) then conv_in (3x3 16 -> 384)
     run_conv1(dev, get_conv(w, "vae.post_quant_conv"), h, wd, s.in.p, nullptr, A);
@@ -820,7 +820,7 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                 open = true;
             }
             run_crop(dev, 16, lh, lw, tile_lh, tile_lw, hi, wi, src_g.p, in);
-            decode_tile(dev, weights, s, tile_lh);
+            decode_tile(dev, weights, s, tile_lh, tile_lw);
             run_tile_acc(dev, 3, out_h, out_w, ph, pw, hi * AE_FACTOR, wi * AE_FACTOR, out, gw.p,
                          acc.p, wacc.p);
             if (++issued == kTilesPerCommit) {
