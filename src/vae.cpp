@@ -31,23 +31,36 @@
 // SHADER ABI (shaders/vae_ops.metal)
 // ---------------------------------------------------------------------------
 // Params at [[buffer(0)]], then the listed buffers at [[buffer(1)]]...
-// Conv activations are F16 zero-padded planes ([IC][PH][PW]); results are F32.
+// Conv activations are F16 zero-padded **channel-last** planes ([PH][PW][IC], polyphase
+// [4][SH][SW][IC] for the stride-2 convolution); accumulation and results are F32.  Both operands
+// of the 3x3 tensor conv are then stride-1 along their contraction axis.
 //
 // kernel_vae_rmsnorm_silu_pad_f16        params KArgsVaeNormPad
-//   [1] src f32 [C][H][W] [2] gamma f32 [C] [3] dst_pad f16 [C][PH][PW]
+//   [1] src f32 [C][H][W] [2] gamma f32 [C] [3] dst_pad f16 [PH][PW][C]
 //   y = F.normalize(x, dim=1, eps=1e-12) * sqrt(C) * gamma  (+ SiLU when apply_silu)
-//   grid (PH, 1, 1) threads (256, 1, 1)
+//   grid (ceil(PW/8), PH, 1) threads (256, 1, 1); one simdgroup per pixel, used for C = 384 on
+//   planes of at most 64x64
+// kernel_vae_rmsnorm_silu_pad_f16_t{32,16}_{96,192,384}   params KArgsVaeNormPad
+//   same buffers and maths, but the plane is transposed through threadgroup memory (F32) so that
+//   both the planar read and the channel-last write are coalesced
+//   grid (ceil(PW/TGPIX), PH, 1) threads (256, 1, 1), TGPIX = 32 for C = 96 and 16 above
 // kernel_vae_rmsnorm_silu_f32            params KArgsVaeNormPad
 //   [1] src f32 [C][H][W] [2] gamma [3] dst f32 [C][H][W]     grid (H,1,1) threads 256
 // kernel_vae_pad_f16                     params KArgsVaeNormPad
-//   [1] src f32 [C][H][W] [2] dst_pad f16 [C][PH][PW]         grid (PH,1,1) threads 256
-// kernel_vae_upsample2x_pad_f16          params KArgsVaeUpsample {C,H,W,pad0}
-//   [1] src f32 [C][H][W] [2] dst f16 [C][2H+2][2W+2]  (nearest 2x, 1 px zero border)
-//   grid (2H+2, 1, 1) threads (256, 1, 1)
+//   [1] src f32 [C][H][W] [2] unused [3] dst_pad f16 [PH][PW][C]
+//   grid (ceil(PW/256), PH, 1) threads (256, 1, 1)
+// kernel_vae_pad_poly2_f16_t16_{96,192,384}   params KArgsVaeNormPad
+//   [1] src f32 [C][H][W] [2] unused [3] dst f16 [4][SH][SW][C], SH = (H>>1)+1, SW = (W>>1)+1
+//   grid (ceil(SW/TGPIX), SH * 4, 1) threads (256, 1, 1); the row index is ry * 4 + poly
+// kernel_vae_upsample2x_pad_f16_t16_{192,384}   params KArgsVaeNormPad {C,H,W,0,...}
+//   [1] src f32 [C][H][W] [2] unused [3] dst f16 [2H+2][2W+2][C]  (nearest 2x, 1 px zero border)
+//   grid (ceil((2W+2)/TGPIX), 2H+2, 1) threads (256, 1, 1), TGPIX = 16
 // kernel_vae_conv2d_small_oc             params KArgsVaeConv2d
-//   [1] w f16 [KH*KW][OC][IC] (tap major)  [2] xp f16 [IC][PH][PW]  [3] dst f32 [OC][OH][OW]
+//   [1] w f16 [KH*KW][OC][IC] (tap major)  [2] xp f16 [PH][PW][IC]  [3] dst f32 [OC][OH][OW]
 //   [4] bias f32 [OC] (null if has_bias==0)  [5] residual f32 [OC][OH][OW] (null if unused)
 //   grid (ceil(OW/256), OH, OC) threads (256, 1, 1)   (PH = IH+pt+pb, PW = IW+pl+pr)
+//   The IC == 3 and the OC == 3 kernels accumulate every output channel per thread and only run
+//   the z = 0 threadgroups, so those shapes are launched with gz = 1.
 // kernel_vae_conv2d_tensor_3x3_*        params KArgsVaeConv2d, same weight layout
 //   grid (ceil(OW/64)*OH, ceil(OC/TM), 1) threads (128, 1, 1), TM = 16 / 96 / 128
 // kernel_vae_conv2d_1x1_64x64            params KArgsVaeConv2d
@@ -60,15 +73,20 @@
 // kernel_crop_2d_f32                     params KTileAcc {C, H, W, th, tw, y0, x0, pad0}
 //   [1] src f32 [C][H][W]  [2] dst_tile f32 [C][th][tw]
 //   grid (C, th, 1) threads (128, 1, 1)   (GPU tile crop out of the staged full image)
+// kernel_vae_qkv_to_f16_nc               params KArgsVaeAttn {C, N, unused, pad0}
+//   [1] qkv f32 [3][C][N]  [2] out f16 [3][N][C]  (transpose + cast, 32 x 32 tiles)
+//   grid (ceil(N/32), ceil(C/32), 3) threads (256, 1, 1)
 // kernel_vae_mid_attn                    params KArgsVaeAttn {C, N, scale, pad0}
-//   [1] qkv f32 [3][C][N]  [2] dst f32 [C][N]     grid (ceil(N/32), 1, 1) threads 128
+//   [1] qkv f16 [3][N][C]  [2] dst f32 [C][N]     grid (ceil(N/32), 1, 1) threads 256
 // kernel_gaussian_weights_2d             params {C, th, tw, pad0, var, pad1}
 //   [1] dst f32 [C][th][tw]     grid (th, 1, 1) threads (256, 1, 1)
 // kernel_tile_accumulate                 params {C, H, W, th, tw, y0, x0, pad0}
 //   [1] tile [C][th][tw] [2] gw [C][th][tw] [3] acc [C][H][W] [4] wacc [H][W]
 //   grid (C, th, 1) threads (128, 1, 1)
 // kernel_tile_normalize                  params {C, H, W, pad0}
-//   [1] acc [2] wacc [3] dst      grid (C, 1, 1) threads (256, 1, 1)
+//   [1] acc [2] wacc [3] dst
+//   grid (ceil(H*W/256), C, 1) threads (256, 1, 1); a (C, 1, 1) grid keeps the plane walk that
+//   dit.cpp still launches
 // ===========================================================================
 
 #include "vosr_model.h"
@@ -76,6 +94,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -87,13 +106,6 @@ namespace {
 
 constexpr int AE_FACTOR = 8;       // Qwen-Image VAE spatial compression
 constexpr float GAUSS_VAR = 0.01f; // tiled_vae._gaussian_weights variance
-
-struct KVaeUpsample {
-    int32_t C;
-    int32_t H;
-    int32_t W;
-    int32_t pad0;
-};
 
 struct KVaeAttn {
     int32_t C;
@@ -230,19 +242,31 @@ void run_rmsnorm_pad(gpu::Device& dev, int C, int H, int W, const void* gamma, b
     p.apply_silu = silu ? 1 : 0;
     const int PH = H + pt + pb;
     const int PW = W + pl + pr;
-    // Two thread mappings for the same maths. The coalesced one (one thread per pixel, 4 rows x 64
-    // columns per threadgroup) is 4.4x faster at C=96 512x512 and 2.4x at C=192 256x256 because a
-    // warp then reads and writes 32 consecutive columns of one channel plane; at C=384 64x64 the
-    // per-pixel simdgroup form is 3.7x faster because it keeps a whole warp on one pixel. Numbers
-    // and the shapes they were taken on: shaders/changes.md.
-    if ((int64_t)H * W >= 65536) {
-        dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16_coal", (uint32_t)((PW + 63) / 64),
-                     (uint32_t)((PH + 3) / 4), 1, 256, 1, 1, &p, sizeof(p),
-                     {src, gamma, dst_pad_f16});
+    // The output plane is channel last, so the planar F32 source has to be transposed. The
+    // threadgroup-tile kernels do that in one pass with coalesced reads and writes; the
+    // per-simdgroup kernel keeps a whole pixel in registers and only beats them on the smallest
+    // C = 384 plane (64x64: 0.078 vs 0.091 ms). Tile width: 32 pixels while the tile fits in
+    // 13 KB (C = 96), 16 above that, because at 26 KB the threadgroup occupancy halves.
+    if (C == 384 && (int64_t)H * W <= 4096) {
+        dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16", (uint32_t)((PW + 7) / 8), (uint32_t)PH, 1,
+                     256, 1, 1, &p, sizeof(p), {src, gamma, dst_pad_f16});
         return;
     }
-    dev.dispatch("kernel_vae_rmsnorm_silu_pad_f16", (uint32_t)((PW + 7) / 8), (uint32_t)PH, 1,
-                 256, 1, 1, &p, sizeof(p), {src, gamma, dst_pad_f16});
+    const char* kname = nullptr;
+    int tpx = 16;
+    if (C == 96) {
+        kname = "kernel_vae_rmsnorm_silu_pad_f16_t32_96";
+        tpx = 32;
+    } else if (C == 192) {
+        kname = "kernel_vae_rmsnorm_silu_pad_f16_t16_192";
+    } else if (C == 384) {
+        kname = "kernel_vae_rmsnorm_silu_pad_f16_t16_384";
+    } else {
+        fprintf(stderr, "vae: no channel-last norm+pad kernel for C = %d\n", C);
+        abort();
+    }
+    dev.dispatch(kname, (uint32_t)((PW + tpx - 1) / tpx), (uint32_t)PH, 1, 256, 1, 1, &p,
+                 sizeof(p), {src, gamma, dst_pad_f16});
 }
 
 void run_rmsnorm_f32(gpu::Device& dev, int C, int H, int W, const void* gamma, bool silu,
@@ -271,28 +295,46 @@ void run_pad_f16(gpu::Device& dev, int C, int H, int W, int pt, int pl, int pb, 
     p.pad_bottom = pb;
     p.pad_right = pr;
     p.apply_silu = 0;
-    dev.dispatch("kernel_vae_pad_f16", (uint32_t)(H + pt + pb), (uint32_t)C, 1, 256, 1, 1, &p,
-                 sizeof(p), {src, dst_pad_f16});
+    const int PW = W + pl + pr;
+    dev.dispatch("kernel_vae_pad_f16", (uint32_t)((PW + 255) / 256), (uint32_t)(H + pt + pb), 1,
+                 256, 1, 1, &p, sizeof(p), {src, nullptr, dst_pad_f16});
 }
 
+// Polyphase 2x2 de-interleaved zero padding: writes [4][SH][SW][C] with SH = (H>>1)+1. The grid
+// row index is ry * 4 + poly, so the four phases of one source row are dispatched next to each
+// other and share their source cache lines.
 void run_pad_poly2_f16(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_poly_f16) {
     KArgsVaeNormPad p{};
     p.C = C;
     p.H = H;
     p.W = W;
-    p.pad_top = 0;
-    p.pad_left = 0;
-    p.pad_bottom = 1;
-    p.pad_right = 1;
-    p.apply_silu = 0;
-    dev.dispatch("kernel_vae_pad_poly2_f16", (uint32_t)((H >> 1) + 1), (uint32_t)C, 1, 256, 1, 1,
-                 &p, sizeof(p), {src, dst_poly_f16});
+    const int SH = (H >> 1) + 1;
+    const int SW = (W >> 1) + 1;
+    const char* kname = nullptr;
+    if (C == 96) kname = "kernel_vae_pad_poly2_f16_t16_96";
+    else if (C == 192) kname = "kernel_vae_pad_poly2_f16_t16_192";
+    else if (C == 384) kname = "kernel_vae_pad_poly2_f16_t16_384";
+    else {
+        fprintf(stderr, "vae: no channel-last polyphase pad kernel for C = %d\n", C);
+        abort();
+    }
+    dev.dispatch(kname, (uint32_t)((SW + 15) / 16), (uint32_t)(SH * 4), 1, 256, 1, 1, &p,
+                 sizeof(p), {src, nullptr, dst_poly_f16});
 }
 
 void run_upsample2x(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_pad_f16) {
-    KVaeUpsample p{C, H, W, 0};
-    dev.dispatch("kernel_vae_upsample2x_pad_f16", (uint32_t)(2 * H + 2), (uint32_t)C, 1, 256, 1, 1,
-                 &p, sizeof(p), {src, dst_pad_f16});
+    KArgsVaeNormPad p{};
+    p.C = C;
+    p.H = H;
+    p.W = W;
+    const char* kname = (C == 192) ? "kernel_vae_upsample2x_pad_f16_t16_192"
+                                   : "kernel_vae_upsample2x_pad_f16_t16_384";
+    if (C != 192 && C != 384) {
+        fprintf(stderr, "vae: no channel-last upsample kernel for C = %d\n", C);
+        abort();
+    }
+    dev.dispatch(kname, (uint32_t)((2 * W + 2 + 15) / 16), (uint32_t)(2 * H + 2), 1, 256, 1, 1, &p,
+                 sizeof(p), {src, nullptr, dst_pad_f16});
 }
 
 // 3x3 (or KHxKW) convolution from a padded F16 plane.
@@ -337,9 +379,13 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
                      {c.wt, xp_f16, out, c.bias, residual});
         return;
     }
+    // Both small-OC shapes accumulate every output channel of a pixel in one thread and only the
+    // z = 0 threadgroups do work, so the other OC - 1 z slices are not launched at all.
+    const bool ic3_all_oc = (c.IC == 3 && c.OC <= 128);
+    const bool oc3_all_ic = (c.OC == 3 && (c.IC & 31) == 0);
+    const uint32_t gz = (ic3_all_oc || oc3_all_ic) ? 1u : (uint32_t)p.OC;
     dev.dispatch("kernel_vae_conv2d_small_oc", (uint32_t)((p.OW + 255) / 256), (uint32_t)p.OH,
-                 (uint32_t)p.OC, 256, 1, 1, &p, sizeof(p),
-                 {c.wt, xp_f16, out, c.bias, residual});
+                 gz, 256, 1, 1, &p, sizeof(p), {c.wt, xp_f16, out, c.bias, residual});
 }
 
 void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x,
@@ -373,10 +419,18 @@ void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x,
                  sizeof(p), {c.wt, x, out, c.bias, residual});
 }
 
-void run_mid_attn(gpu::Device& dev, int C, int N, const void* qkv, void* out) {
+// to_qkv [3C][N] F32 -> [3][N][C] F16 so the mid-block attention can run both of its matmuls on
+// the tensor units with a contiguous contraction axis and half the K/V bytes.
+void run_qkv_f16(gpu::Device& dev, int C, int N, const void* qkv_f32, void* out_f16) {
+    KVaeAttn p{C, N, 0.0f, 0};
+    dev.dispatch("kernel_vae_qkv_to_f16_nc", (uint32_t)((N + 31) / 32), (uint32_t)((C + 31) / 32),
+                 3, 256, 1, 1, &p, sizeof(p), {qkv_f32, out_f16});
+}
+
+void run_mid_attn(gpu::Device& dev, int C, int N, const void* qkv_f16, void* out) {
     KVaeAttn p{C, N, 1.0f / std::sqrt((float)C), 0};
-    dev.dispatch("kernel_vae_mid_attn", (uint32_t)((N + 31) / 32), 1, 1, 128, 1, 1, &p, sizeof(p),
-                 {qkv, out});
+    dev.dispatch("kernel_vae_mid_attn", (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1, &p, sizeof(p),
+                 {qkv_f16, out});
 }
 
 void run_gauss2d(gpu::Device& dev, int C, int th, int tw, void* dst) {
@@ -402,6 +456,15 @@ void run_crop(gpu::Device& dev, int C, int H, int W, int th, int tw, int y0, int
 void run_tile_norm(gpu::Device& dev, int C, int H, int W, const void* acc, const void* wacc,
                    void* dst) {
     KTileNorm p{C, H, W, 0};
+    const int64_t plane = (int64_t)H * W;
+    // One threadgroup per 256 pixels of one channel: the whole canvas is in flight instead of C
+    // threadgroups of 256 threads walking every plane. C == 1 keeps the single-threadgroup grid
+    // that kernel_tile_normalize still handles for dit.cpp.
+    if (C > 1) {
+        dev.dispatch("kernel_tile_normalize", (uint32_t)((plane + 255) / 256), (uint32_t)C, 1,
+                     256, 1, 1, &p, sizeof(p), {acc, wacc, dst});
+        return;
+    }
     dev.dispatch("kernel_tile_normalize", (uint32_t)C, 1, 1, 256, 1, 1, &p, sizeof(p),
                  {acc, wacc, dst});
 }
@@ -473,12 +536,16 @@ void res_block(gpu::Device& dev, const SafetensorsFile& w, const std::string& p,
 }
 
 void attention_block(gpu::Device& dev, const SafetensorsFile& w, const std::string& p,
-                     const float* cur, float* nxt, float* T, float* Q, int C, int H, int Wd) {
+                     const float* cur, float* nxt, float* T, float* Q, void* xp,
+                     int C, int H, int Wd) {
     // identity = cur; x = RMSNorm2D(x); qkv = to_qkv(x); attn; proj + identity
-    // (three distinct buffers: the 1x1 convs and the attention read and write the same extents)
+    // (so the 1x1 convs, the qkv staging and the attention all read and write distinct extents;
+    //  xp holds the F16 [3][N][C] qkv staging that the attention consumes)
+    const int N = H * Wd;
     run_rmsnorm_f32(dev, C, H, Wd, w.get(p + ".norm.gamma").data, false, cur, T);
-    run_conv1(dev, get_conv(w, p + ".to_qkv"), H, Wd, T, nullptr, Q); // [3C][N] = [3][C][N]
-    run_mid_attn(dev, C, H * Wd, Q, T);
+    run_conv1(dev, get_conv(w, p + ".to_qkv"), H, Wd, T, nullptr, Q); // [3C][N] f32
+    run_qkv_f16(dev, C, N, Q, xp);                                    // [3][N][C] f16
+    run_mid_attn(dev, C, N, xp, T);
     run_conv1(dev, get_conv(w, p + ".proj"), H, Wd, T, cur, nxt);
 }
 
@@ -574,7 +641,7 @@ void encode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     res_block(dev, w, "vae.encoder.down_blocks.10", A, B, T, S, xp, 384, 384, h, wd);
     // mid_block : resnets.0 -> attentions.0 -> resnets.1
     res_block(dev, w, "vae.encoder.mid_block.resnets.0", B, A, T, S, xp, 384, 384, h, wd);
-    attention_block(dev, w, "vae.encoder.mid_block.attentions.0", A, B, T, S, 384, h, wd);
+    attention_block(dev, w, "vae.encoder.mid_block.attentions.0", A, B, T, S, xp, 384, h, wd);
     res_block(dev, w, "vae.encoder.mid_block.resnets.1", B, A, T, S, xp, 384, 384, h, wd);
     // norm_out (RMSNorm2D + SiLU) -> conv_out(384 -> 16)
     run_rmsnorm_pad(dev, 384, h, wd, w.get("vae.encoder.norm_out.gamma").data, true, 1, 1, 1, 1, A,
@@ -602,7 +669,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
     run_conv3(dev, get_conv(w, "vae.decoder.conv_in"), h, wd, 1, 1, 1, 1, 1, xp, nullptr, B, 0);
     // mid_block
     res_block(dev, w, "vae.decoder.mid_block.resnets.0", B, A, T, S, xp, 384, 384, h, wd);
-    attention_block(dev, w, "vae.decoder.mid_block.attentions.0", A, B, T, S, 384, h, wd);
+    attention_block(dev, w, "vae.decoder.mid_block.attentions.0", A, B, T, S, xp, 384, h, wd);
     res_block(dev, w, "vae.decoder.mid_block.resnets.1", B, A, T, S, xp, 384, 384, h, wd);
     // current: A (384 @ lt)
 
