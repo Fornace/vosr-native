@@ -10,6 +10,8 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 | **Repository (GitHub)** | `matchbox::github/Fornace/vosr-native` (`Fornace/vosr-native`, private) |
 | **Default model bundle (W8A8 ConvRot, 1.79 GB)** | `/Users/ffrappo/Models/vosr2-current/` -> `/Users/ffrappo/Models/vosr2-w8a8/vosr2_w8a8_convrot.safetensors` |
 | **FP16 model bundle (3.39 GB)** | `/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors` |
+| **Cloudflare R2 CDN (team weights)** | `s3://fornace-models/vosr2-20261027/` (`https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/vosr2-20261027/`) |
+| **Mac model registry** | `matchbox::github/Fornace/mac-models` (`./install.sh vosr2`) |
 | **4K product-photo native outputs** | `/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/` |
 | **Upstream Python reference** | `/Users/ffrappo/works/reference/VOSR/` |
 
@@ -39,14 +41,16 @@ LQ image
   -> PNG / JPG
 ```
 
-## Build and Run
+## Install, Build and Run
 
 ```bash
-./build.sh                       # shaders/*.metal -> build/vosr.metallib, src + tools -> build/vosr-native
-./build/vosr-native -c ~/Models/vosr2-current/vosr2_w8a8_convrot.safetensors \
-    -i in.png -o out.png -u 2                 # 1024 -> 2048
-./build/vosr-native -c ~/Models/vosr2-current/vosr2_w8a8_convrot.safetensors \
-    -i a.jpg -o a.png -i b.jpg -o b.png -u 1  # several images, one warm model
+# One-command team setup (builds vosr-native + downloads 1.79 GB W8A8 weights from R2 CDN into ~/Models/vosr2-current):
+git clone matchbox::github/Fornace/vosr-native ~/works/repos/vosr-native
+~/works/repos/vosr-native/install.sh            # add --fp16 to also fetch the 3.39 GB FP16 weights
+
+# Run from any directory (defaults to ~/Models/vosr2-current/vosr2_w8a8_convrot.safetensors and ~/Models/vosr2-current/vosr.metallib):
+~/Models/vosr2-current/vosr-native -i in.png -o out.png -u 2                 # 1024 -> 2048
+~/Models/vosr2-current/vosr-native -i a.jpg -o a.png -i b.jpg -o b.png -u 1  # several images, one warm model
 ```
 
 `-i`/`-o` repeat: one process maps the weights and allocates the GPU workspace once, then runs every image pair in sequence.

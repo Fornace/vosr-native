@@ -36,12 +36,12 @@ namespace {
 
 void usage(const char* argv0) {
     fprintf(stderr,
-            "usage: %s -c <weights.safetensors> -i <in> -o <out> [-i <in> -o <out> ...] [options]\n"
+            "usage: %s [-c <weights.safetensors>] -i <in> -o <out> [-i <in> -o <out> ...] [options]\n"
             "\n"
-            "  -c, --checkpoint PATH     packed weights (.safetensors)\n"
+            "  -c, --checkpoint PATH     packed weights (default ~/Models/vosr2-current/vosr2_w8a8_convrot.safetensors)\n"
             "  -i, --input PATH          low quality input image (repeatable, one -o each)\n"
             "  -o, --output PATH         output image (.png or .jpg), pairs with the previous -i\n"
-            "      --metallib PATH       metallib (default build/vosr.metallib)\n"
+            "      --metallib PATH       metallib (default build/vosr.metallib or ~/Models/vosr2-current/vosr.metallib)\n"
             "  -u, --upscale N           input upscale factor before restoration (default 1)\n"
             "      --tile-size N         DiT pixel tile size, 0 disables tiling (default 512)\n"
             "      --tile-overlap N      DiT pixel tile overlap (default 64)\n"
@@ -64,7 +64,7 @@ void usage(const char* argv0) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         vosr::RunOptions opt;
-        opt.metallib_path = "build/vosr.metallib";
+        bool explicit_metallib = false;
 
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
                 opt.outputs.push_back(val(a.c_str()));
             } else if (a == "--metallib") {
                 opt.metallib_path = val(a.c_str());
+                explicit_metallib = true;
             } else if (a == "-u" || a == "--upscale") {
                 opt.cfg.upscale = std::atoi(val(a.c_str()));
             } else if (a == "--tile-size") {
@@ -125,6 +126,33 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "vosr-native: unknown option '%s'\n", a.c_str());
                 usage(argv[0]);
                 return 2;
+            }
+        }
+
+        const char* home = std::getenv("HOME");
+        const std::string home_str = home ? home : "";
+        if (opt.weights_path.empty() && !home_str.empty()) {
+            opt.weights_path = home_str + "/Models/vosr2-current/vosr2_w8a8_convrot.safetensors";
+        }
+        if (!explicit_metallib) {
+            NSFileManager* fm = [NSFileManager defaultManager];
+            auto exists = [&](const std::string& p) -> bool {
+                return !p.empty() && [fm fileExistsAtPath:[NSString stringWithUTF8String:p.c_str()]];
+            };
+            std::string bin_dir;
+            if (argv[0]) {
+                const std::string a0(argv[0]);
+                const size_t sl = a0.find_last_of('/');
+                if (sl != std::string::npos) bin_dir = a0.substr(0, sl);
+            }
+            if (exists("build/vosr.metallib")) {
+                opt.metallib_path = "build/vosr.metallib";
+            } else if (!bin_dir.empty() && exists(bin_dir + "/vosr.metallib")) {
+                opt.metallib_path = bin_dir + "/vosr.metallib";
+            } else if (!home_str.empty() && exists(home_str + "/Models/vosr2-current/vosr.metallib")) {
+                opt.metallib_path = home_str + "/Models/vosr2-current/vosr.metallib";
+            } else {
+                opt.metallib_path = "build/vosr.metallib";
             }
         }
 
