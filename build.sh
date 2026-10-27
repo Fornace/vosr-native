@@ -7,7 +7,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD="$ROOT/build"
 mkdir -p "$BUILD"
 
-METAL_STD="${METAL_STD:-metal4.1}"
+if [ -z "${METAL_STD:-}" ]; then
+  if xcrun -sdk macosx metal -std=metal4.1 -x metal -c -o /dev/null /dev/null >/dev/null 2>&1; then
+    METAL_STD="metal4.1"
+  else
+    METAL_STD="metal4.0"
+  fi
+fi
 METAL_FLAGS=(-std="$METAL_STD" -O3 -ffast-math -I "$ROOT/shaders")
 CXXFLAGS=(-std=c++17 -O3 -fno-math-errno -Wall -Wextra -Wno-unused-parameter
           -I "$ROOT/src" -I "$ROOT/tools")

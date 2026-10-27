@@ -141,7 +141,7 @@ static inline ConvRotLane convrot_lane(constant KArgsConvRotQuant & p, uint tg, 
 // 16-lane reduction inside the lane-group, then across the row's nb lane-groups. `slot` is a
 // 16-float threadgroup scratch (one float per lane-group) and must be distinct per reduction so a
 // single barrier per reduction is enough.
-static inline float convrot_group_reduce(float a, const ConvRotLane & l, ushort tid,
+static inline float convrot_group_reduce(float a, thread const ConvRotLane & l, ushort tid,
                                         threadgroup float * slot, bool is_max) {
     FOR_UNROLL (ushort m = 1; m < 16; m <<= 1) {
         const float o = simd_shuffle_xor(a, m);
