@@ -41,17 +41,6 @@
 
 namespace vosr {
 
-struct RunOptions {
-    std::string weights_path;
-    std::string metallib_path;
-    std::vector<std::string> inputs;  // every input is paired with one output
-    std::vector<std::string> outputs;
-    bool warmup = false;
-    VosrConfig cfg;
-};
-
-int run_vosr(const RunOptions& opt, VosrTimings* timings);
-
 namespace {
 
 constexpr int AE_FACTOR = 8;

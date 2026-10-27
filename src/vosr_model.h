@@ -132,6 +132,18 @@ struct VosrTimings {
     double total_wall_ms = 0.0;
 };
 
+struct RunOptions {
+    std::string weights_path;
+    std::string metallib_path;
+    std::vector<std::string> inputs;  // every input is paired with one output
+    std::vector<std::string> outputs;
+    bool warmup = false;
+    VosrConfig cfg;
+};
+
+// Public in-process pipeline entry point implemented in src/pipeline.mm
+int run_vosr(const RunOptions& opt, VosrTimings* timings);
+
 // Stage entry points implemented in src/vae.cpp, src/dinov2.cpp, src/dit.cpp
 void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* lq_rgb, int H, int W,
