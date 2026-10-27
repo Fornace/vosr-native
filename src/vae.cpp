@@ -699,18 +699,19 @@ void tile_params(int tile_size_px, int tile_overlap_px, int lh, int lw, int& lt,
     ov = std::min(ov, lt - 1);
 }
 
-// _pad_to_multiple(x, 8) with mode="reflect" (reflect101), right/bottom only
+// _pad_to_multiple(x, 8) with mode="reflect" (periodic reflect101), right/bottom only
 void pad_reflect(const float* src, int C, int H, int W, int Hp, int Wp, std::vector<float>& dst) {
     dst.assign((size_t)C * Hp * Wp, 0.0f);
+    auto reflect_idx = [](int i, int n) -> int {
+        if (n <= 1) return 0;
+        const int p = 2 * (n - 1);
+        int m = i % p;
+        if (m < 0) m += p;
+        return (m < n) ? m : (p - m);
+    };
     std::vector<int> col((size_t)Wp), row((size_t)Hp);
-    for (int x = 0; x < Wp; ++x) {
-        int m = (x < W) ? x : (2 * (W - 1) - x);
-        col[(size_t)x] = m < 0 ? 0 : (m >= W ? W - 1 : m);
-    }
-    for (int y = 0; y < Hp; ++y) {
-        int m = (y < H) ? y : (2 * (H - 1) - y);
-        row[(size_t)y] = m < 0 ? 0 : (m >= H ? H - 1 : m);
-    }
+    for (int x = 0; x < Wp; ++x) col[(size_t)x] = (x < W) ? x : reflect_idx(x, W);
+    for (int y = 0; y < Hp; ++y) row[(size_t)y] = (y < H) ? y : reflect_idx(y, H);
     for (int c = 0; c < C; ++c) {
         const float* s = src + (size_t)c * H * W;
         float* d = dst.data() + (size_t)c * Hp * Wp;

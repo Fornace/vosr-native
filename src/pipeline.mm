@@ -352,9 +352,11 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         int W0 = 0, H0 = 0;
         if (!load_image_rgb(in_path, src01, W0, H0)) return 1;
         const int up = std::max(1, opt.cfg.upscale);
-        int Ht = H0 * up;
-        int Wt = W0 * up;
-        fprintf(stderr, "vosr: input %dx%d -> %dx%d (upscale %d)\n", W0, H0, Wt, Ht, up);
+        const int Ht_orig = H0 * up;
+        const int Wt_orig = W0 * up;
+        int Ht = Ht_orig;
+        int Wt = Wt_orig;
+        fprintf(stderr, "vosr: input %dx%d -> %dx%d (upscale %d)\n", W0, H0, Wt_orig, Ht_orig, up);
 
         // ---- GPU PIL-bicubic resize of the LQ image to the working resolution ----
         dev.set_profile_label("resize");
@@ -372,28 +374,52 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
 
         int lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
         int lw = (Wt + AE_FACTOR - 1) / AE_FACTOR;
-        const int lh0 = lh, lw0 = lw; // unpadded latent, defines the final output crop
+        const int lh0 = lh, lw0 = lw; // unpadded latent
 
         // ---- the DiT shaders implement the 64 latent px training tile only ----
         gpu::Buf* lq_gpu = &g_lq01;
         if (lh < DIT_TILE_LATENT || lw < DIT_TILE_LATENT) {
-            const int need_h = std::max(Ht, DIT_TILE_LATENT * AE_FACTOR);
-            const int need_w = std::max(Wt, DIT_TILE_LATENT * AE_FACTOR);
+            const int need_h = std::max(lh, DIT_TILE_LATENT) * AE_FACTOR;
+            const int need_w = std::max(lw, DIT_TILE_LATENT) * AE_FACTOR;
             gpu::Buf& g_pad = ensure(s_lqpad, sizeof(float) * (size_t)3 * need_h * need_w);
             if (!g_pad.ok()) {
                 fprintf(stderr, "vosr: padded input allocation failed\n");
                 return 1;
             }
-            dev.begin();
-            // edge-clamp replicate: resize with the src and dst given the same extents is not
-            // a crop, so grow by resampling the already resized image onto the padded canvas
-            run_resize_rgb(dev, 3, Ht, Wt, need_h, need_w, g_lq01.p, g_pad.p);
-            dev.commit();
+            // Reflect-pad the [Ht, Wt] resized crop at (0, 0) onto the [need_h, need_w] working
+            // canvas so [0..Ht_orig, 0..Wt_orig] stays at 1:1 target scale and cropping the
+            // top-left [Ht_orig, Wt_orig] after decode/wavelet preserves the full input region.
+            auto reflect_idx = [](int i, int n) -> int {
+                if (n <= 1) return 0;
+                const int p = 2 * (n - 1);
+                int m = i % p;
+                if (m < 0) m += p;
+                return (m < n) ? m : (p - m);
+            };
+            std::vector<int> rmap((size_t)need_h), cmap((size_t)need_w);
+            for (int y = 0; y < need_h; ++y) rmap[(size_t)y] = (y < Ht) ? y : reflect_idx(y, Ht);
+            for (int x = 0; x < need_w; ++x) cmap[(size_t)x] = (x < Wt) ? x : reflect_idx(x, Wt);
+            const float* src_p = g_lq01.as<float>();
+            float* dst_p = g_pad.as<float>();
+            for (int c = 0; c < 3; ++c) {
+                const float* sc = src_p + (size_t)c * Ht * Wt;
+                float* dc = dst_p + (size_t)c * need_h * need_w;
+                for (int y = 0; y < need_h; ++y) {
+                    const float* srow = sc + (size_t)rmap[(size_t)y] * Wt;
+                    float* drow = dc + (size_t)y * need_w;
+                    if (need_w == Wt) {
+                        memcpy(drow, srow, sizeof(float) * (size_t)Wt);
+                    } else {
+                        memcpy(drow, srow, sizeof(float) * (size_t)Wt);
+                        for (int x = Wt; x < need_w; ++x) drow[x] = srow[cmap[(size_t)x]];
+                    }
+                }
+            }
             lq_gpu = &g_pad;
             fprintf(stderr,
                     "vosr: warning: latent %dx%d is below the %d px DiT tile; the working image "
-                    "is padded to %dx%d and the output cropped back\n",
-                    lw0, lh0, DIT_TILE_LATENT, need_w, need_h);
+                    "is reflect-padded from %dx%d to %dx%d and the output cropped back to %dx%d\n",
+                    lw0, lh0, DIT_TILE_LATENT, Wt_orig, Ht_orig, need_w, need_h, Wt_orig, Ht_orig);
             Ht = need_h;
             Wt = need_w;
             lh = (Ht + AE_FACTOR - 1) / AE_FACTOR;
@@ -612,9 +638,9 @@ int run_vosr(const RunOptions& opt, VosrTimings* timings) {
         }
         t.wavelet_ms = now_ms() - t_stage;
 
-        // ---- crop back to the unpadded extent when the input was padded up to the tile ----
-        const int keep_w = lw0 * AE_FACTOR;
-        const int keep_h = lh0 * AE_FACTOR;
+        // ---- crop back to the exact unpadded target extent (Wt_orig x Ht_orig) ----
+        const int keep_w = Wt_orig;
+        const int keep_h = Ht_orig;
         int out_w = Ow, out_h = Oh;
         std::vector<uint8_t> cropped;
         const uint8_t* out_px = rgb;
