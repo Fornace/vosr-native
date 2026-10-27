@@ -22,7 +22,7 @@ Everything below is what the host code dispatches or reads today, verified again
 
 | host file | kernels |
 | --- | --- |
-| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_rmsnorm_silu_f32`, `kernel_vae_pad_poly2_f16`, `kernel_vae_conv2d_tensor_3x3_96x64`, `kernel_vae_conv2d_tensor_3x3_128x64`, `kernel_vae_conv2d_tensor_3x3_16x64`, `kernel_vae_conv2d_tensor_3x3_96x64_k16`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_1x1_64x64`, `kernel_vae_conv2d_1x1_small`, `kernel_vae_upsample2x_pad_f16`, `kernel_vae_mid_attn`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize`, `kernel_crop_2d_f32` |
+| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16`, `kernel_vae_rmsnorm_silu_pad_f16_t32_96` / `_t16_192` / `_t16_384`, `kernel_vae_rmsnorm_silu_f32`, `kernel_vae_pad_poly2_f16_t16_96` / `_t16_192` / `_t16_384`, `kernel_vae_conv2d_tensor_3x3_96x64`, `kernel_vae_conv2d_tensor_3x3_128x64`, `kernel_vae_conv2d_tensor_3x3_16x64`, `kernel_vae_conv2d_tensor_3x3_96x64_k16`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_1x1_64x64`, `kernel_vae_conv2d_1x1_small`, `kernel_vae_upsample2x_pad_f16_t16_192` / `_t16_384`, `kernel_vae_qkv_to_f16_nc`, `kernel_vae_mid_attn`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize`, `kernel_crop_2d_f32` |
 | `src/dinov2.cpp` | `kernel_dino_crop_bicubic_norm`, `kernel_dino_patch_gather`, `kernel_dino_patch_embed`, `kernel_dino_cls_embed`, `kernel_strip_cls_token`, `kernel_layernorm_mul_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_gelu_quantize_i8_convrot`, `kernel_gelu_f32`, `kernel_vosr_qkv_prep_f16`, `kernel_flash_attn_nax_d64` |
 | `src/dit.cpp` | `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`, `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`, `kernel_swiglu_quantize_i8_convrot`, `kernel_swiglu_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16`, `kernel_flash_attn_nax_d64`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
 | `src/pipeline.mm` | `kernel_bicubic_resize_rgb`, `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` |
@@ -35,17 +35,20 @@ The exact parameter and buffer lists are in the header comment of each dispatche
 | --- | --- | --- |
 | `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128` | `(ceil(n/128), ceil(rows/64), 1)` | `(128,1,1)` |
 | `kernel_vae_conv2d_tensor_3x3_96x64` / `_96x64_k16` / `_128x64` / `_16x64` | `(ceil(OW/64)*OH, ceil(OC/TM), 1)`, TM = 96 / 96 / 128 / 16 | `(128,1,1)` |
-| `kernel_vae_conv2d_small_oc` | `(ceil(OW/256), OH, OC)` | `(256,1,1)` |
+| `kernel_vae_conv2d_small_oc` | `(ceil(OW/256), OH, OC)`, or `(ceil(OW/256), OH, 1)` when `IC == 3 && OC <= 128` or `OC == 3 && IC % 32 == 0` | `(256,1,1)` |
 | `kernel_vae_conv2d_1x1_64x64` | `(ceil(N/64), ceil(OC/64), 1)` | `(128,1,1)` |
 | `kernel_vae_conv2d_1x1_small` | `(ceil(N/256), 1, 1)` | `(256,1,1)` |
-| `kernel_vae_rmsnorm_silu_pad_f16` | `(ceil(PW/8), PH, 1)` | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_pad_f16` | `(ceil(PW/8), PH, 1)`, only for `C = 384` on planes of at most 64x64 | `(256,1,1)` |
+| `kernel_vae_rmsnorm_silu_pad_f16_t32_96` / `_t16_192` / `_t16_384` | `(ceil(PW/TGPIX), PH, 1)`, TGPIX = 32 for `C = 96` and 16 above | `(256,1,1)` |
 | `kernel_vae_rmsnorm_silu_f32` | `(ceil(W/8), H, 1)` | `(256,1,1)` |
-| `kernel_vae_pad_f16`, `kernel_vae_pad_poly2_f16` | `(PH or OH+1, C, 1)` | `(256,1,1)` |
-| `kernel_vae_upsample2x_pad_f16` | `(2H+2, C, 1)` | `(256,1,1)` |
-| `kernel_vae_mid_attn` | `(ceil(N/32), 1, 1)` | `(128,1,1)` |
+| `kernel_vae_pad_f16` | `(ceil(PW/256), PH, 1)` | `(256,1,1)` |
+| `kernel_vae_pad_poly2_f16_t16_{96,192,384}` | `(ceil(SW/16), SH*4, 1)`, row index `ry * 4 + poly` | `(256,1,1)` |
+| `kernel_vae_upsample2x_pad_f16_t16_{192,384}` | `(ceil((2W+2)/16), 2H+2, 1)` | `(256,1,1)` |
+| `kernel_vae_qkv_to_f16_nc` | `(ceil(N/32), ceil(C/32), 3)` | `(256,1,1)` |
+| `kernel_vae_mid_attn` | `(ceil(N/32), 1, 1)` | `(256,1,1)` |
 | `kernel_gaussian_weights_2d` | `(th, 1, 1)` | `(256,1,1)` |
 | `kernel_tile_accumulate`, `kernel_crop_2d_f32` | `(C, th, 1)` | `(128,1,1)` |
-| `kernel_tile_normalize` | `(C, 1, 1)` | `(256,1,1)` |
+| `kernel_tile_normalize` | `(ceil(H*W/256), C, 1)`, or `(C, 1, 1)` for the single-channel plane walk that `src/dit.cpp` still launches | `(256,1,1)` |
 | `kernel_layernorm_*`, `kernel_rms_mul_add_*`, `kernel_quantize_i8_convrot`, `kernel_swiglu_quantize_i8_convrot`, `kernel_gelu_*` | `(rows, 1, 1)` | `(256,1,1)` |
 | `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16` | `(tokens, ceil(heads/4), batch)` | `(128,1,1)` |
 | `kernel_flash_attn_nax_d64` | `(ceil(Sq/64), heads, batch)` | `(128,1,1)` |
@@ -64,22 +67,50 @@ The exact parameter and buffer lists are in the header comment of each dispatche
   staging or dtype conversion: `kernel_vae_conv2d_tensor_3x3_*` and `kernel_vae_conv2d_small_oc`
   read the tap-major `F16 [KH*KW][OC][IC]` array, `kernel_vae_conv2d_1x1_64x64` and
   `kernel_vae_conv2d_1x1_small` read `F16 [OC][IC]`.
+- **VAE conv input planes are channel last.** `xp` is `F16 [PH][PW][IC]` (polyphase
+  `[4][SH][SW][IC]`), so a pixel's channels are one contiguous word and both operands of the 3x3
+  tensor conv are stride 1 along the contraction axis. Every writer produces that layout:
+  `kernel_vae_rmsnorm_silu_pad_f16*` (norm+SiLU+pad), `kernel_vae_pad_poly2_f16_t16_*`
+  (stride 2), `kernel_vae_upsample2x_pad_f16_t16_*` and `kernel_vae_pad_f16` (`conv_in`,
+  `C = 3 / 16`). A new writer or reader cannot pick its own layout.
 - **VAE 3x3 convs** use the tensor instantiations when `IC % 32 == 0` or (`IC == 16` and
   `OC % 96 == 0`) and `OC` is a multiple of the TM tile (`96`, `128`, or `16` for the `OC = 16`
   encoder output): the kernel clamps rather than masks out-of-range output channels, so a partial
-  channel tile would write garbage. Stride 1 reads the zero-padded `[IC][PH][PW]` plane directly;
-  stride 2 reads the polyphase `[4][IC][OH+1][OW+1]` plane that `kernel_vae_pad_poly2_f16`
+  channel tile would write garbage. Stride 1 reads the zero-padded `[PH][PW][IC]` plane directly;
+  stride 2 reads the polyphase `[4][OH+1][OW+1][IC]` plane that `kernel_vae_pad_poly2_f16_t16_*`
   writes (each tap then lands on one contiguous phase). Everything else (the `IC = 3` encoder
   input, the `OC = 3` decoder output) uses `kernel_vae_conv2d_small_oc`.
 - **VAE 1x1 convs** use `kernel_vae_conv2d_1x1_64x64` when `OC % 64 == 0`, otherwise
   `kernel_vae_conv2d_1x1_small`.
+- **VAE mid-block attention** stages the `to_qkv` output (`F32 [3C][N]`, `C = 384`) through
+  `kernel_vae_qkv_to_f16_nc` into `F16 [3][N][C]`, so the channel axis the tensor units contract
+  over is contiguous, and `kernel_vae_mid_attn` reads that staging (its `qkv` buffer is F16, not
+  F32) and writes `F32 [C][N]`. The staging lives in the same `xp` scratch buffer the convs use,
+  which the attention block does not need; it needs `3 * N * C` halves, i.e. less than the
+  `192 * (tile + 4)^2` the conv path allocates for a 512 px tile.
+- **`kernel_vae_conv2d_small_oc`'s two fast paths** (`IC == 3 && OC <= 128`, `OC == 3 &&
+  IC % 32 == 0`) accumulate every output channel of a pixel in one thread, so only the z = 0
+  threadgroups do work and the host launches `gz = 1`. Their threads reach every threadgroup
+  barrier even past the last column (the address is clamped and only the stores are skipped).
 - **VAE tiling** uploads the whole padded image (`[3][Hp][Wp]`) and the whole latent
   (`[16][lh][lw]`) once and dispatches `kernel_crop_2d_f32` per tile, so no tile data crosses the
   host/GPU boundary; up to 8 tiles share one `dev.begin()` / `dev.commit()` pair (the dispatches
   in an encoder are serial and each is preceded by a buffer barrier). A host copy cannot be
   batched that way: it would overwrite the tile input of an uncommitted command buffer.
-- The 2x upsample kernel emits `[C][2H+2][2W+2]` with a 1 px zero border, so the following conv
+- The 2x upsample kernel emits channel-last `[2H+2][2W+2][C]` with a 1 px zero border, so the
+  following conv
   declares pads `(1,1,1,1)` with `IH/IW = 2H/2W` to match `PH/PW`.
+- **Row-kernel dispatch grid.** `kernel_quantize_i8_convrot`,
+  `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_layernorm_mul_quantize_i8_convrot`,
+  `kernel_swiglu_quantize_i8_convrot` and `kernel_gelu_quantize_i8_convrot` pack several token
+  rows into one 256-thread threadgroup (`ConvRotLane` in `shaders/convrot_gemm.metal`): 16
+  lane-groups of 16 values cover 16 256-value blocks, a `k`-wide row uses `ceil(k/256)` of them
+  and the remaining lane-groups take the next row. Their grid is
+  `ceil(rows / convrot_rows_per_tg(k))` (`src/vosr_model.h`), i.e. 2 rows per threadgroup at
+  `k = 1536`, 4 at `k = 1024`, 1 at `k >= 4096`; the kernel also guards a partial last
+  threadgroup, so passing `rows` stays correct but launches threadgroups that exit at once. The
+  `_f32` row kernels (`kernel_rms_mul_add_f32`, `kernel_layernorm_mul_f32`,
+  `kernel_swiglu_f32`, `kernel_gelu_f32`) are still one row per threadgroup, grid `rows`.
 - **DiT weight dtype selects the path**: `dit.blocks.0.attn.qkv.weight` `I8` = W8A8 ConvRot
   (`kernel_rms_mul_add_quantize_i8_convrot` + `kernel_mul_mm_i8_convrot_64x128` +
   `kernel_swiglu_quantize_i8_convrot`, per-row activation scales), `F16` =
