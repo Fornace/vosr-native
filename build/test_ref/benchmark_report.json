@@ -1,6 +1,6 @@
 {
  "schema": "vosr-native-bench/1",
- "generated_at": "2026-10-27T02:10:34",
+ "generated_at": "2026-10-26T18:14:36",
  "host": {
   "machine": "arm64",
   "python": "3.12.13",
@@ -16,38 +16,39 @@
  "provenance": {
   "repo": {
    "path": "/Users/ffrappo/works/repos/vosr-native",
-   "git_head": "ebca0837e8d11f8d5615f3bd9fadb8da5df17ff5",
-   "git_subject": "Revert \"pipeline: skip the identity resample at upscale 1\"",
+   "git_head": "310d04117292a07f5de39d69db2c8b0d06687656",
+   "git_subject": "host engine: match the real shader ABI, real-weight parity 1.8e-2 / 3.3e-3",
    "dirty": true,
    "dirty_paths": [
-    "shaders/changes-attn-gemm.md",
-    "shaders/changes-channel-last-xp.md",
-    "shaders/changes-half-activations.md",
-    "shaders/changes.md",
-    "shaders/convrot_gemm.metal",
-    "shaders/dit_attn.metal",
-    "shaders/vae_ops.metal",
-    "src/dinov2.cpp",
+    "build/",
+    "rc/dinov2.cpp",
+    "scripts/",
+    "shaders/",
     "src/dit.cpp",
+    "src/gpu.h",
+    "src/gpu.mm",
     "src/kernel_abi.md",
+    "src/pipeline.mm",
+    "src/safetensors.cpp",
+    "src/safetensors.h",
     "src/vae.cpp",
     "src/vosr_model.h",
-    "uild/test_ref/benchmark_report.json"
+    "tools/main.mm"
    ]
   },
   "binary": {
    "path": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native",
    "exists": true,
-   "bytes": 224248,
-   "mtime": "2026-10-27T02:10:34",
-   "sha256": "db438cd8bdf522859a5e815aa1ebfddb477206dea08964c2502825e19183530f"
+   "bytes": 221448,
+   "mtime": "2026-10-26T18:14:15",
+   "sha256": "eb139be752f8aa47fb84021cc2ecc659a7bb1f833955a494630e36a4bde84b89"
   },
   "metallib": {
    "path": "/Users/ffrappo/works/repos/vosr-native/build/vosr.metallib",
    "exists": true,
-   "bytes": 470012,
-   "mtime": "2026-10-27T02:10:29",
-   "sha256": "a8dd8caed6b10d9f2ceb4291fc0596c0ff68cf9357b1230729467b10fcb2348b"
+   "bytes": 359567,
+   "mtime": "2026-10-26T18:14:11",
+   "sha256": "d83b237890c4d2f352c7b7978db900b8a282090f1b8c9b7e15ca2193f5bf261b"
   },
   "weights": {
    "w8a8": {
@@ -159,6 +160,8 @@
    }
   ],
   "blocks": [
+   "2k",
+   "4k",
    "parity"
   ],
   "tolerance_rule": "per-tap rel_l2 <= 3 x the published PyTorch error of the same precision variant against the FP32 reference taps (build/test_ref/quant_eval.json); taps whose published error is 0 use 1e-06",
@@ -211,19 +214,19 @@
      "dump_env": {
       "VOSR_DUMP_DIR": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/dump-w8a8-wavelet"
      },
-     "process_wall_s": 0.8534394999733195,
+     "process_wall_s": 1.4684855419909582,
      "timings_ms": {
-      "load": 237.4,
-      "resize": 22.3,
-      "vae_encode": 167.9,
-      "dinov2": 49.4,
-      "dit": 81.4,
-      "vae_decode": 60.6,
-      "wavelet": 1.0,
-      "save": 7.5
+      "load": 392.9,
+      "resize": 24.8,
+      "vae_encode": 238.2,
+      "dinov2": 162.0,
+      "dit": 183.4,
+      "vae_decode": 167.3,
+      "wavelet": 2.4,
+      "save": 15.4
      },
-     "stage_total_ms": 360.3,
-     "pass_wall_s": 0.3926,
+     "stage_total_ms": 753.3,
+     "pass_wall_s": 0.7982,
      "input_wh": [
       512,
       512
@@ -243,13 +246,13 @@
      "batch_tiles": 8,
      "device": "Apple M5 Max",
      "weights_mib": 1709.5,
-     "rss_max_bytes": 1958068224,
-     "peak_footprint_bytes": 4024469928,
-     "time_l_wall_s": 0.84,
+     "rss_max_bytes": 1097908224,
+     "peak_footprint_bytes": 4418832808,
+     "time_l_wall_s": 1.46,
      "exit_code": 0,
      "ok": true,
-     "output_bytes": 415393,
-     "output_sha256": "b38334ca999e5f73343e491f8185641a119f2592c3571fa6b8617afd211eef18"
+     "output_bytes": 382873,
+     "output_sha256": "249cecd6d7a483e6a87802d572a8f07e9b3afe8f16f25cfd9cdc45a5410cd0af"
     },
     "taps": {
      "lq_rgb": {
@@ -295,12 +298,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.0008770136378168469,
-      "max_abs": 0.0044868141412734985,
-      "pearson_r": 0.9999996159140254,
+      "rel_l2": 0.0008771851656866595,
+      "max_abs": 0.004499703645706177,
+      "pearson_r": 0.9999996157484885,
       "ref_rms": 0.6162194678088072,
-      "native_rms": 0.616202312179683,
-      "energy_snr_db": 61.139873063521826,
+      "native_rms": 0.6162023135568588,
+      "energy_snr_db": 61.138174428054946,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.002763658708299894,
@@ -338,12 +341,12 @@
       "ref_bytes": 4194304,
       "native_bytes": 4194304,
       "status": "ok",
-      "rel_l2": 0.023270121199615676,
-      "max_abs": 0.7281570434570312,
-      "pearson_r": 0.9997231661490404,
+      "rel_l2": 0.02323238144046104,
+      "max_abs": 0.24405694007873535,
+      "pearson_r": 0.9997235966274691,
       "ref_rms": 0.3620827662887725,
-      "native_rms": 0.36160979779376234,
-      "energy_snr_db": 32.664027094740476,
+      "native_rms": 0.3621550499573586,
+      "energy_snr_db": 32.6781254092974,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.0689560080688873,
@@ -359,12 +362,12 @@
       "ref_bytes": 6291456,
       "native_bytes": 6291456,
       "status": "ok",
-      "rel_l2": 0.01842640757560663,
-      "max_abs": 0.06416822224855423,
-      "pearson_r": 0.9998302732358731,
+      "rel_l2": 0.018620426360978923,
+      "max_abs": 0.06461033970117569,
+      "pearson_r": 0.9998268472821085,
       "ref_rms": 0.23884964539059558,
-      "native_rms": 0.23889179964580234,
-      "energy_snr_db": 34.69118653725353,
+      "native_rms": 0.23896988452141296,
+      "energy_snr_db": 34.60020757976748,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.054947374717093087,
@@ -403,12 +406,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.0028085481380098276,
-      "max_abs": 0.06974178552627563,
-      "pearson_r": 0.9999961674700801,
+      "rel_l2": 0.0031145516160919384,
+      "max_abs": 0.12064868211746216,
+      "pearson_r": 0.9999952231377744,
       "ref_rms": 1.1781089203290558,
-      "native_rms": 1.1786062791947474,
-      "energy_snr_db": 51.03036255989512,
+      "native_rms": 1.1785392223651698,
+      "energy_snr_db": 50.132089347181264,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.009906518107779606,
@@ -425,12 +428,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.005300127534387244,
-      "max_abs": 0.06974178552627563,
-      "pearson_r": 0.999986258771819,
+      "rel_l2": 0.005877599532418864,
+      "max_abs": 0.12064868211746216,
+      "pearson_r": 0.9999828055410044,
       "ref_rms": 0.6242822593940823,
-      "native_rms": 0.6246997398620904,
-      "energy_snr_db": 45.514273601138015,
+      "native_rms": 0.6244925266677066,
+      "energy_snr_db": 44.616000154262835,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.018695010728653327,
@@ -447,24 +450,24 @@
       "ref_bytes": 3145728,
       "native_bytes": 3145728,
       "status": "ok",
-      "rel_l2": 0.009315662476832088,
-      "max_abs": 0.5609092339873314,
-      "pearson_r": 0.9998890837893282,
+      "rel_l2": 0.009548633041937562,
+      "max_abs": 0.6021082773804665,
+      "pearson_r": 0.9998832973466948,
       "ref_rms": 0.7523239966966564,
-      "native_rms": 0.7522992702370931,
-      "energy_snr_db": 40.61572510241394,
+      "native_rms": 0.7522411059895628,
+      "energy_snr_db": 40.40117592923619,
       "nan_native": 0,
       "nan_ref": 0,
       "image": {
-       "psnr_db": 49.108226723370365,
-       "ssim": 0.9981880044542647,
-       "delta_e2000_mean": 0.10947692240954436,
-       "delta_e2000_max": 26.514234013668688,
-       "delta_e76_mean": 0.20219513536078737,
-       "delta_e76_max": 29.328491493521277,
-       "mse": 1.2279405116991274e-05,
-       "max_abs": 0.2804546169936657,
-       "energy_snr_db": 39.00121364103713
+       "psnr_db": 48.8936775501185,
+       "ssim": 0.9981554698755568,
+       "delta_e2000_mean": 0.10709021329633944,
+       "delta_e2000_max": 26.769329197124584,
+       "delta_e76_mean": 0.196018712688654,
+       "delta_e76_max": 33.115235900381116,
+       "mse": 1.2901263484525389e-05,
+       "max_abs": 0.30105413869023323,
+       "energy_snr_db": 38.78666446778527
       },
       "tolerance_rel_l2": 0.030130121168759252,
       "tolerance_basis": "3 x published 1.004e-02",
@@ -479,19 +482,19 @@
      "dump_env": {
       "VOSR_DUMP_DIR": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/dump-w8a8-nofix"
      },
-     "process_wall_s": 0.7249081250047311,
+     "process_wall_s": 0.57005916594062,
      "timings_ms": {
-      "load": 184.6,
-      "resize": 24.6,
-      "vae_encode": 146.5,
-      "dinov2": 98.6,
-      "dit": 135.0,
-      "vae_decode": 94.9,
+      "load": 213.1,
+      "resize": 14.0,
+      "vae_encode": 81.4,
+      "dinov2": 63.0,
+      "dit": 93.2,
+      "vae_decode": 52.9,
       "wavelet": 0.6,
-      "save": 7.4
+      "save": 13.5
      },
-     "stage_total_ms": 475.5,
-     "pass_wall_s": 0.5109,
+     "stage_total_ms": 291.1,
+     "pass_wall_s": 0.32389999999999997,
      "input_wh": [
       512,
       512
@@ -511,66 +514,66 @@
      "batch_tiles": 8,
      "device": "Apple M5 Max",
      "weights_mib": 1709.5,
-     "rss_max_bytes": 1948696576,
-     "peak_footprint_bytes": 4011280808,
-     "time_l_wall_s": 0.71,
+     "rss_max_bytes": 1936785408,
+     "peak_footprint_bytes": 4401727888,
+     "time_l_wall_s": 0.56,
      "exit_code": 0,
      "ok": true,
-     "output_bytes": 415148,
-     "output_sha256": "9ab4b839974e9af2b655fa3cc9c91184612bfb955d698e5d570d362871e734e1"
+     "output_bytes": 382813,
+     "output_sha256": "577ffc0351577bb0b92520d8cf8d836d2d32ce699ecb85ad59c49119bb1a99e4"
     },
     "png_nofix": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/w8a8-nofix.png",
     "worst": {
-     "rel_l2": 0.023270121199615676,
+     "rel_l2": 0.02323238144046104,
      "tap": "dino_layer17"
     },
     "png_nofix_check": {
      "pixels_equal_to_own_vae_dec_tap": true,
-     "mean_abs_diff_vs_ref_tap_u8": 0.2769877115885417
+     "mean_abs_diff_vs_ref_tap_u8": 0.27345911661783856
     },
     "wavelet_vs_nofix": {
-     "psnr_db": 38.18679713083339,
-     "ssim": 0.985675605522423,
-     "delta_e2000_mean": 0.8839595079882631,
-     "delta_e2000_max": 6.853557453369886,
-     "delta_e76_mean": 1.7607923529917024,
-     "delta_e76_max": 10.051420552802405,
-     "mse": 0.00015181695863728258,
-     "max_abs": 0.07058826088905334,
-     "energy_snr_db": 28.086455847653564
+     "psnr_db": 38.15180369059456,
+     "ssim": 0.9853581113991655,
+     "delta_e2000_mean": 0.8926531917273208,
+     "delta_e2000_max": 6.743681024630186,
+     "delta_e76_mean": 1.7801927056312432,
+     "delta_e76_max": 10.135760138845285,
+     "mse": 0.00015304517099560126,
+     "max_abs": 0.07450981438159943,
+     "energy_snr_db": 28.050474081612645
     },
     "wavelet_vs_lq": {
-     "psnr_db": 27.308430977712987,
-     "ssim": 0.8425466436077412,
-     "delta_e2000_mean": 1.8539997379931008,
-     "delta_e2000_max": 76.87588042999676,
-     "delta_e76_mean": 3.1475478645701767,
-     "delta_e76_max": 83.57137552918827,
-     "mse": 0.0018584757653051754,
-     "max_abs": 0.7843137346208096,
-     "energy_snr_db": 17.42237845293222
+     "psnr_db": 27.291332443889612,
+     "ssim": 0.842570645502533,
+     "delta_e2000_mean": 1.857092412409443,
+     "delta_e2000_max": 76.49726228010176,
+     "delta_e76_mean": 3.1518936572173937,
+     "delta_e76_max": 81.98021131958693,
+     "mse": 0.0018658071611648219,
+     "max_abs": 0.7843137308955193,
+     "energy_snr_db": 17.405279919108846
     },
     "nofix_vs_lq": {
-     "psnr_db": 26.662620610313304,
-     "ssim": 0.8357472417803719,
-     "delta_e2000_mean": 2.081318202881008,
+     "psnr_db": 26.642583292875692,
+     "ssim": 0.8355160600339676,
+     "delta_e2000_mean": 2.088646695176561,
      "delta_e2000_max": 80.69667880433316,
-     "delta_e76_mean": 3.67245546984955,
-     "delta_e76_max": 89.78470290274736,
-     "mse": 0.002156442780468595,
+     "delta_e76_mean": 3.6873617482405305,
+     "delta_e76_max": 87.25142197459613,
+     "mse": 0.002166415083273554,
      "max_abs": 0.8392156949266791,
-     "energy_snr_db": 16.77656808553254
+     "energy_snr_db": 16.756530768094926
     },
     "png_wavelet_vs_ref_tap": {
-     "psnr_db": 37.72472973190585,
-     "ssim": 0.982691196368925,
-     "delta_e2000_mean": 0.9227155179491529,
-     "delta_e2000_max": 33.088214639732236,
-     "delta_e76_mean": 1.845304539829723,
-     "delta_e76_max": 34.870735893170284,
-     "mse": 0.00016886009404345426,
-     "max_abs": 0.3398312032222748,
-     "energy_snr_db": 27.61771664957263
+     "psnr_db": 37.72380980295241,
+     "ssim": 0.9826106976912383,
+     "delta_e2000_mean": 0.9222774571642132,
+     "delta_e2000_max": 33.61154106846109,
+     "delta_e76_mean": 1.844443185792103,
+     "delta_e76_max": 39.86550508675782,
+     "mse": 0.00016889586602521442,
+     "max_abs": 0.3682807385921478,
+     "energy_snr_db": 27.616796720619185
     },
     "failed_checks": [],
     "pass": true,
@@ -603,19 +606,19 @@
      "dump_env": {
       "VOSR_DUMP_DIR": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/dump-fp16-wavelet"
      },
-     "process_wall_s": 0.9348624579142779,
+     "process_wall_s": 1.0207602080190554,
      "timings_ms": {
-      "load": 298.8,
-      "resize": 10.6,
-      "vae_encode": 71.4,
-      "dinov2": 113.4,
-      "dit": 342.6,
-      "vae_decode": 49.6,
-      "wavelet": 1.6,
-      "save": 8.5
+      "load": 336.1,
+      "resize": 12.0,
+      "vae_encode": 99.8,
+      "dinov2": 108.4,
+      "dit": 341.7,
+      "vae_decode": 59.8,
+      "wavelet": 1.8,
+      "save": 11.9
      },
-     "stage_total_ms": 578.6,
-     "pass_wall_s": 0.601,
+     "stage_total_ms": 611.6,
+     "pass_wall_s": 0.6395,
      "input_wh": [
       512,
       512
@@ -635,13 +638,13 @@
      "batch_tiles": 8,
      "device": "Apple M5 Max",
      "weights_mib": 3229.0,
-     "rss_max_bytes": 3531931648,
-     "peak_footprint_bytes": 6061837864,
-     "time_l_wall_s": 0.92,
+     "rss_max_bytes": 3537928192,
+     "peak_footprint_bytes": 6068014680,
+     "time_l_wall_s": 1.01,
      "exit_code": 0,
      "ok": true,
-     "output_bytes": 415103,
-     "output_sha256": "daab0156de9b1d07b6b2bacca35f5e2d430826777283747e8291e1dcbd9bee6f"
+     "output_bytes": 383215,
+     "output_sha256": "8ac50dac14b15d4bf88b10ace973ec608da53d0d29ca1b8be8ed1df9a4a76c53"
     },
     "taps": {
      "lq_rgb": {
@@ -687,12 +690,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.0008770136378168469,
-      "max_abs": 0.0044868141412734985,
-      "pearson_r": 0.9999996159140254,
+      "rel_l2": 0.0008771851656866595,
+      "max_abs": 0.004499703645706177,
+      "pearson_r": 0.9999996157484885,
       "ref_rms": 0.6162194678088072,
-      "native_rms": 0.616202312179683,
-      "energy_snr_db": 61.139873063521826,
+      "native_rms": 0.6162023135568588,
+      "energy_snr_db": 61.138174428054946,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.002763658708299894,
@@ -795,12 +798,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.0003394567742457404,
-      "max_abs": 0.010421589016914368,
-      "pearson_r": 0.9999999427120647,
+      "rel_l2": 0.00033664909552433525,
+      "max_abs": 0.009627014398574829,
+      "pearson_r": 0.9999999436510237,
       "ref_rms": 1.1781089203290558,
-      "native_rms": 1.1781351711462804,
-      "energy_snr_db": 69.38431040126252,
+      "native_rms": 1.178135310985972,
+      "energy_snr_db": 69.456450960283,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.0018491341432253336,
@@ -817,12 +820,12 @@
       "ref_bytes": 262144,
       "native_bytes": 262144,
       "status": "ok",
-      "rel_l2": 0.0006406029217259343,
-      "max_abs": 0.010421603918075562,
-      "pearson_r": 0.999999795903509,
+      "rel_l2": 0.0006353045260081413,
+      "max_abs": 0.009627044200897217,
+      "pearson_r": 0.9999997992969109,
       "ref_rms": 0.6242822593940823,
-      "native_rms": 0.6243075994456335,
-      "energy_snr_db": 63.868221697878624,
+      "native_rms": 0.6243084827802345,
+      "energy_snr_db": 63.940361013447166,
       "nan_native": 0,
       "nan_ref": 0,
       "tolerance_rel_l2": 0.003489579585107419,
@@ -839,24 +842,24 @@
       "ref_bytes": 3145728,
       "native_bytes": 3145728,
       "status": "ok",
-      "rel_l2": 0.0008891383103231225,
-      "max_abs": 0.04450058937072754,
-      "pearson_r": 0.9999989894673834,
+      "rel_l2": 0.000818708064611741,
+      "max_abs": 0.03607472777366638,
+      "pearson_r": 0.9999991441062213,
       "ref_rms": 0.7523239966966564,
-      "native_rms": 0.7522867305038229,
-      "energy_snr_db": 61.02061353789664,
+      "native_rms": 0.7522868393026054,
+      "energy_snr_db": 61.7374186321959,
       "nan_native": 0,
       "nan_ref": 0,
       "image": {
-       "psnr_db": 69.513115158813,
-       "ssim": 0.9999730182807243,
-       "delta_e2000_mean": 0.011129081887073055,
-       "delta_e2000_max": 1.863532895225553,
-       "delta_e76_mean": 0.020465906733367893,
-       "delta_e76_max": 2.493066533365339,
-       "mse": 1.118635207736076e-07,
-       "max_abs": 0.02225029468536377,
-       "energy_snr_db": 59.406102076479776
+       "psnr_db": 70.22992025314097,
+       "ssim": 0.9999754892041679,
+       "delta_e2000_mean": 0.010941073993430112,
+       "delta_e2000_max": 1.7176038711159227,
+       "delta_e76_mean": 0.02033672673993426,
+       "delta_e76_max": 2.104675838543845,
+       "mse": 9.484358786932275e-08,
+       "max_abs": 0.01803736388683319,
+       "energy_snr_db": 60.12290717080775
       },
       "tolerance_rel_l2": 0.004331261456636975,
       "tolerance_basis": "3 x published 1.444e-03",
@@ -871,19 +874,19 @@
      "dump_env": {
       "VOSR_DUMP_DIR": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/dump-fp16-nofix"
      },
-     "process_wall_s": 0.8837992920307443,
+     "process_wall_s": 1.0597672919975594,
      "timings_ms": {
-      "load": 303.3,
-      "resize": 9.5,
-      "vae_encode": 70.1,
-      "dinov2": 78.4,
-      "dit": 282.1,
-      "vae_decode": 90.4,
-      "wavelet": 0.6,
-      "save": 7.4
+      "load": 371.7,
+      "resize": 13.5,
+      "vae_encode": 100.5,
+      "dinov2": 94.2,
+      "dit": 269.0,
+      "vae_decode": 136.9,
+      "wavelet": 0.7,
+      "save": 16.6
      },
-     "stage_total_ms": 521.6,
-     "pass_wall_s": 0.5415,
+     "stage_total_ms": 601.3,
+     "pass_wall_s": 0.6352000000000001,
      "input_wh": [
       512,
       512
@@ -903,66 +906,66 @@
      "batch_tiles": 8,
      "device": "Apple M5 Max",
      "weights_mib": 3229.0,
-     "rss_max_bytes": 3530145792,
-     "peak_footprint_bytes": 6050647544,
-     "time_l_wall_s": 0.87,
+     "rss_max_bytes": 3530915840,
+     "peak_footprint_bytes": 6051614296,
+     "time_l_wall_s": 1.05,
      "exit_code": 0,
      "ok": true,
-     "output_bytes": 414872,
-     "output_sha256": "3bac0639c8056e6e8809ef2059c5c54df67a3dfa0e208600a713c3fa370c565a"
+     "output_bytes": 383023,
+     "output_sha256": "866c1df2f2fe1c65507f77efe0c8388859ce3e41e3bb7d9936d4f334186cb144"
     },
     "png_nofix": "/Users/ffrappo/works/repos/vosr-native/build/bench/parity/fp16-nofix.png",
     "worst": {
-     "rel_l2": 0.0008891383103231225,
-     "tap": "vae_dec_rgb"
+     "rel_l2": 0.0008771851656866595,
+     "tap": "vae_enc_latent"
     },
     "png_nofix_check": {
      "pixels_equal_to_own_vae_dec_tap": true,
-     "mean_abs_diff_vs_ref_tap_u8": 0.028235117594401043
+     "mean_abs_diff_vs_ref_tap_u8": 0.027818044026692707
     },
     "wavelet_vs_nofix": {
-     "psnr_db": 38.113721701545316,
-     "ssim": 0.985276608193927,
-     "delta_e2000_mean": 0.8988862654878926,
-     "delta_e2000_max": 6.7774976682764505,
-     "delta_e76_mean": 1.8054352380572474,
+     "psnr_db": 38.11384601887367,
+     "ssim": 0.9852691848549971,
+     "delta_e2000_mean": 0.8989039812576789,
+     "delta_e2000_max": 6.79825253116904,
+     "delta_e76_mean": 1.8054600370147806,
      "delta_e76_max": 10.051420552802405,
-     "mse": 0.00015439307956471109,
+     "mse": 0.00015438866010711747,
      "max_abs": 0.07450979948043823,
-     "energy_snr_db": 28.00773812276727
+     "energy_snr_db": 28.007899395749174
     },
     "wavelet_vs_lq": {
-     "psnr_db": 27.284403101369765,
-     "ssim": 0.8426788603661365,
-     "delta_e2000_mean": 1.8584667398025871,
+     "psnr_db": 27.285026556442197,
+     "ssim": 0.8426535367045287,
+     "delta_e2000_mean": 1.8584536376007852,
      "delta_e2000_max": 76.06469146264598,
-     "delta_e76_mean": 3.1521526248242155,
+     "delta_e76_mean": 3.1523385735141742,
      "delta_e76_max": 80.01731196001334,
-     "mse": 0.001868786507471394,
+     "mse": 0.0018685182515180837,
      "max_abs": 0.7843137308955193,
-     "energy_snr_db": 17.398350576589003
+     "energy_snr_db": 17.39897403166143
     },
     "nofix_vs_lq": {
-     "psnr_db": 26.632691362433007,
-     "ssim": 0.83560015862908,
-     "delta_e2000_mean": 2.0930458924318214,
+     "psnr_db": 26.633283092036315,
+     "ssim": 0.8355655062440684,
+     "delta_e2000_mean": 2.0929919894295628,
      "delta_e2000_max": 80.51378171992506,
-     "delta_e76_mean": 3.7035120831962636,
+     "delta_e76_mean": 3.7033095287761246,
      "delta_e76_max": 85.43854275947525,
-     "mse": 0.0021713551532829213,
+     "mse": 0.0021710593246114206,
      "max_abs": 0.8392156949266791,
-     "energy_snr_db": 16.746638837652245
+     "energy_snr_db": 16.747230567255553
     },
     "png_wavelet_vs_ref_tap": {
-     "psnr_db": 38.06889087813292,
-     "ssim": 0.9843558892365253,
-     "delta_e2000_mean": 0.9065542709888984,
-     "delta_e2000_max": 7.718855114213286,
-     "delta_e76_mean": 1.8227521813486416,
+     "psnr_db": 38.068732011443856,
+     "ssim": 0.9843628755136806,
+     "delta_e2000_mean": 0.9066462719445249,
+     "delta_e2000_max": 7.994553750928694,
+     "delta_e76_mean": 1.823089792119671,
      "delta_e76_max": 10.492652768216866,
-     "mse": 0.00015599508396118894,
-     "max_abs": 0.08156980574131012,
-     "energy_snr_db": 27.961877795799694
+     "mse": 0.00015600079042922218,
+     "max_abs": 0.08717998117208481,
+     "energy_snr_db": 27.96171892911063
     },
     "failed_checks": [],
     "pass": true,
@@ -976,10 +979,1175 @@
    "roundtrip_max_abs": 0.0
   }
  },
- "bench": {},
+ "bench": {
+  "2k": {
+   "baseline": {
+    "precision": "bf16, MPS",
+    "warm_s": 12.8,
+    "cold_s": 20.6,
+    "peak_mps_driver_gib": 18.1,
+    "source": "r18 out/vosr2-bf16, opus-10x-delivery batch, 2026-10-20"
+   },
+   "cases": {
+    "dress": {
+     "input": {
+      "path": "/Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/dress.png",
+      "exists": true,
+      "bytes": 1266270,
+      "mtime": "2026-10-23T18:17:22",
+      "sha256": "c57f825c480d9bcdfbefc50304a2d5404c1a6d0ed842eb605decec956a79f096"
+     },
+     "reference": {
+      "path": "/Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/out/vosr2-bf16/dress.png",
+      "exists": true,
+      "bytes": 2516486,
+      "mtime": "2026-10-23T18:27:38"
+     },
+     "upscale": 2,
+     "run_details": [
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/dress.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/dress.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet",
+       "warmup": false,
+       "align": "wavelet",
+       "process_wall_s": 8.179683750029653,
+       "timings_ms": {
+        "load": 539.1,
+        "resize": 59.2,
+        "vae_encode": 1063.6,
+        "dinov2": 955.4,
+        "dit": 2960.6,
+        "vae_decode": 2116.8,
+        "wavelet": 109.8,
+        "save": 231.0
+       },
+       "stage_total_ms": 7206.2,
+       "pass_wall_s": 7.5179,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2689564672,
+       "peak_footprint_bytes": 5306829560,
+       "time_l_wall_s": 8.16,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 3049311,
+       "output_sha256": "45909e1bb63b21682fef4590055c35ad1248a7e9d460b6edf428b0a3e7871702"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/dress.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/dress.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 14.765187832992524,
+       "timings_ms": {
+        "load": 533.9,
+        "resize": 31.5,
+        "vae_encode": 1191.3,
+        "dinov2": 667.6,
+        "dit": 2865.3,
+        "vae_decode": 2163.0,
+        "wavelet": 23.8,
+        "save": 165.9
+       },
+       "stage_total_ms": 6911.0,
+       "pass_wall_s": 7.1218,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2697609216,
+       "peak_footprint_bytes": 5314906920,
+       "time_l_wall_s": 14.75,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 3049311,
+       "output_sha256": "45909e1bb63b21682fef4590055c35ad1248a7e9d460b6edf428b0a3e7871702"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/dress.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/dress.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 14.25086483405903,
+       "timings_ms": {
+        "load": 497.6,
+        "resize": 31.0,
+        "vae_encode": 1085.9,
+        "dinov2": 619.8,
+        "dit": 2697.4,
+        "vae_decode": 2085.7,
+        "wavelet": 62.5,
+        "save": 173.1
+       },
+       "stage_total_ms": 6551.3,
+       "pass_wall_s": 6.7685,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2701819904,
+       "peak_footprint_bytes": 5314890560,
+       "time_l_wall_s": 14.24,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 3049311,
+       "output_sha256": "45909e1bb63b21682fef4590055c35ad1248a7e9d460b6edf428b0a3e7871702"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/dress.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/dress.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 14.760157374897972,
+       "timings_ms": {
+        "load": 646.8,
+        "resize": 63.5,
+        "vae_encode": 1132.9,
+        "dinov2": 684.8,
+        "dit": 2652.0,
+        "vae_decode": 1965.2,
+        "wavelet": 60.2,
+        "save": 150.6
+       },
+       "stage_total_ms": 6495.0,
+       "pass_wall_s": 6.722600000000001,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2677932032,
+       "peak_footprint_bytes": 5307517736,
+       "time_l_wall_s": 14.75,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 3049311,
+       "output_sha256": "45909e1bb63b21682fef4590055c35ad1248a7e9d460b6edf428b0a3e7871702"
+      }
+     ],
+     "summary": {
+      "runs": 4,
+      "ok": true,
+      "warm_pass_s": {
+       "min": 6.722600000000001,
+       "median": 6.7685,
+       "values": [
+        6.722600000000001,
+        6.7685,
+        7.1218
+       ]
+      },
+      "cold_pass_s": {
+       "min": 7.5179,
+       "median": 7.5179,
+       "values": [
+        7.5179
+       ]
+      },
+      "cold_process_s": {
+       "min": 8.179683750029653,
+       "median": 8.179683750029653,
+       "values": [
+        8.179683750029653
+       ]
+      },
+      "rss_max_bytes": 2701819904,
+      "peak_footprint_bytes": 5314906920,
+      "output_deterministic": true,
+      "output_sha256": "45909e1bb63b21682fef4590055c35ad1248a7e9d460b6edf428b0a3e7871702",
+      "stage_ms_min": {
+       "load": 497.6,
+       "resize": 31.0,
+       "vae_encode": 1063.6,
+       "dinov2": 619.8,
+       "dit": 2652.0,
+       "vae_decode": 1965.2,
+       "wavelet": 23.8,
+       "save": 150.6
+      },
+      "stage_ms_last": {
+       "load": 646.8,
+       "resize": 63.5,
+       "vae_encode": 1132.9,
+       "dinov2": 684.8,
+       "dit": 2652.0,
+       "vae_decode": 1965.2,
+       "wavelet": 60.2,
+       "save": 150.6
+      }
+     },
+     "speed": {
+      "pytorch_s": 12.8,
+      "warm_pass_s": 6.722600000000001,
+      "cold_process_s": 8.179683750029653,
+      "warm_speedup": 1.9040252283342753,
+      "cold_speedup": 1.564852675380463
+     },
+     "comparison": {
+      "native": "/Users/ffrappo/works/repos/vosr-native/build/bench/2k/dress.png",
+      "shape": [
+       2048,
+       2048
+      ],
+      "ref_size": [
+       2048,
+       2048
+      ],
+      "input_size": [
+       1024,
+       1024
+      ],
+      "vs_pytorch": {
+       "psnr_db": 37.83708421555267,
+       "ssim": 0.9905554551534186,
+       "delta_e2000_mean": 0.7500523530912268,
+       "delta_e2000_max": 36.54083575222869,
+       "delta_e76_mean": 0.8156084815009026,
+       "delta_e76_max": 42.371007982991806,
+       "mse": 0.00016454760990651507,
+       "max_abs": 0.5137254893779755,
+       "energy_snr_db": 36.48278106718343
+      },
+      "vs_pytorch_low_band": {
+       "psnr_db": 49.60017084914927,
+       "ssim": 0.9991858640737914,
+       "delta_e2000_mean": 0.3633066362810285,
+       "delta_e2000_max": 3.637115250905176,
+       "delta_e76_mean": 0.38770821173569536,
+       "delta_e76_max": 4.487906640175135,
+       "mse": 1.096435062120055e-05,
+       "max_abs": 0.05754584074020386,
+       "energy_snr_db": 48.226556419940714
+      },
+      "detail": {
+       "detail_energy": 0.0017596902762698815,
+       "lanczos_detail_energy": 0.0012410237625054177,
+       "detail_vs_lanczos": 1.417934393711659,
+       "detail_gain_db": 1.5165613697670088
+      },
+      "ref_detail": {
+       "detail_energy": 0.001723265366135135,
+       "lanczos_detail_energy": 0.0012410237625054177,
+       "detail_vs_lanczos": 1.3885836985555804,
+       "detail_gain_db": 1.4257206249844434
+      }
+     }
+    },
+    "flyer": {
+     "input": {
+      "path": "/Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png",
+      "exists": true,
+      "bytes": 1460863,
+      "mtime": "2026-10-23T18:17:22",
+      "sha256": "d57dc4bdc0c19b0cdce6a97caa1d7bafe6b262a73d297d65a29da337e5a92e46"
+     },
+     "reference": {
+      "path": "/Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/out/vosr2-bf16/flyer.png",
+      "exists": true,
+      "bytes": 4508263,
+      "mtime": "2026-10-23T18:27:52"
+     },
+     "upscale": 2,
+     "run_details": [
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/flyer.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet",
+       "warmup": false,
+       "align": "wavelet",
+       "process_wall_s": 7.25165575009305,
+       "timings_ms": {
+        "load": 520.4,
+        "resize": 42.2,
+        "vae_encode": 971.5,
+        "dinov2": 604.8,
+        "dit": 2817.1,
+        "vae_decode": 1994.3,
+        "wavelet": 27.2,
+        "save": 186.7
+       },
+       "stage_total_ms": 6414.8,
+       "pass_wall_s": 6.6565,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2685894656,
+       "peak_footprint_bytes": 5298965312,
+       "time_l_wall_s": 7.24,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 5089449,
+       "output_sha256": "0e6ce69c8c8d9227a68746a63e8ff5fff1cfdfa6cdbe57197a85daaded56a895"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/flyer.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 13.71270725002978,
+       "timings_ms": {
+        "load": 469.1,
+        "resize": 27.3,
+        "vae_encode": 1127.4,
+        "dinov2": 610.8,
+        "dit": 2662.6,
+        "vae_decode": 1992.2,
+        "wavelet": 22.0,
+        "save": 192.8
+       },
+       "stage_total_ms": 6415.0,
+       "pass_wall_s": 6.6464,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2700066816,
+       "peak_footprint_bytes": 5313104656,
+       "time_l_wall_s": 13.7,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 5089449,
+       "output_sha256": "0e6ce69c8c8d9227a68746a63e8ff5fff1cfdfa6cdbe57197a85daaded56a895"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/flyer.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 13.744611957925372,
+       "timings_ms": {
+        "load": 543.5,
+        "resize": 25.9,
+        "vae_encode": 1105.8,
+        "dinov2": 607.7,
+        "dit": 2638.7,
+        "vae_decode": 1972.6,
+        "wavelet": 21.3,
+        "save": 183.0
+       },
+       "stage_total_ms": 6346.1,
+       "pass_wall_s": 6.567,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2694119424,
+       "peak_footprint_bytes": 5307173672,
+       "time_l_wall_s": 13.74,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 5089449,
+       "output_sha256": "0e6ce69c8c8d9227a68746a63e8ff5fff1cfdfa6cdbe57197a85daaded56a895"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/artifacts/imagineer/moss-baseline-20261020/runs/opus-10x-delivery/r18/in/flyer.png -o /Users/ffrappo/works/repos/vosr-native/build/bench/2k/flyer.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 2 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 13.854219165979885,
+       "timings_ms": {
+        "load": 526.1,
+        "resize": 26.8,
+        "vae_encode": 1106.6,
+        "dinov2": 607.6,
+        "dit": 2648.1,
+        "vae_decode": 2014.9,
+        "wavelet": 21.6,
+        "save": 228.5
+       },
+       "stage_total_ms": 6398.8,
+       "pass_wall_s": 6.6662,
+       "input_wh": [
+        1024,
+        1024
+       ],
+       "working_wh": [
+        2048,
+        2048
+       ],
+       "upscale": 2,
+       "dit_grid": [
+        5,
+        5
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 25,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 2694234112,
+       "peak_footprint_bytes": 5307239136,
+       "time_l_wall_s": 13.84,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 5089449,
+       "output_sha256": "0e6ce69c8c8d9227a68746a63e8ff5fff1cfdfa6cdbe57197a85daaded56a895"
+      }
+     ],
+     "summary": {
+      "runs": 4,
+      "ok": true,
+      "warm_pass_s": {
+       "min": 6.567,
+       "median": 6.6464,
+       "values": [
+        6.567,
+        6.6464,
+        6.6662
+       ]
+      },
+      "cold_pass_s": {
+       "min": 6.6565,
+       "median": 6.6565,
+       "values": [
+        6.6565
+       ]
+      },
+      "cold_process_s": {
+       "min": 7.25165575009305,
+       "median": 7.25165575009305,
+       "values": [
+        7.25165575009305
+       ]
+      },
+      "rss_max_bytes": 2700066816,
+      "peak_footprint_bytes": 5313104656,
+      "output_deterministic": true,
+      "output_sha256": "0e6ce69c8c8d9227a68746a63e8ff5fff1cfdfa6cdbe57197a85daaded56a895",
+      "stage_ms_min": {
+       "load": 469.1,
+       "resize": 25.9,
+       "vae_encode": 971.5,
+       "dinov2": 604.8,
+       "dit": 2638.7,
+       "vae_decode": 1972.6,
+       "wavelet": 21.3,
+       "save": 183.0
+      },
+      "stage_ms_last": {
+       "load": 526.1,
+       "resize": 26.8,
+       "vae_encode": 1106.6,
+       "dinov2": 607.6,
+       "dit": 2648.1,
+       "vae_decode": 2014.9,
+       "wavelet": 21.6,
+       "save": 228.5
+      }
+     },
+     "speed": {
+      "pytorch_s": 12.8,
+      "warm_pass_s": 6.567,
+      "cold_process_s": 7.25165575009305,
+      "warm_speedup": 1.9491396375818486,
+      "cold_speedup": 1.7651141258099237
+     },
+     "comparison": {
+      "native": "/Users/ffrappo/works/repos/vosr-native/build/bench/2k/flyer.png",
+      "shape": [
+       2048,
+       2048
+      ],
+      "ref_size": [
+       2048,
+       2048
+      ],
+      "input_size": [
+       1024,
+       1024
+      ],
+      "vs_pytorch": {
+       "psnr_db": 39.43116975813766,
+       "ssim": 0.9752239839469358,
+       "delta_e2000_mean": 0.5211030556291788,
+       "delta_e2000_max": 39.89165930357291,
+       "delta_e76_mean": 0.9531143391318984,
+       "delta_e76_max": 44.75498787449314,
+       "mse": 0.0001139942706327101,
+       "max_abs": 0.4470588266849518,
+       "energy_snr_db": 29.59750807789341
+      },
+      "vs_pytorch_low_band": {
+       "psnr_db": 49.64068606116555,
+       "ssim": 0.9984104749797398,
+       "delta_e2000_mean": 0.22413868296421824,
+       "delta_e2000_max": 5.199202518576935,
+       "delta_e76_mean": 0.38412422949555514,
+       "delta_e76_max": 6.7387569062722354,
+       "mse": 1.086254012972346e-05,
+       "max_abs": 0.060719072818756104,
+       "energy_snr_db": 39.57557873290072
+      },
+      "detail": {
+       "detail_energy": 0.002852380997282422,
+       "lanczos_detail_energy": 0.0016835532986733664,
+       "detail_vs_lanczos": 1.694262367297838,
+       "detail_gain_db": 2.28980664463814
+      },
+      "ref_detail": {
+       "detail_energy": 0.002786277746047447,
+       "lanczos_detail_energy": 0.0016835532986733664,
+       "detail_vs_lanczos": 1.6549982398793215,
+       "detail_gain_db": 2.1879753623191602
+      }
+     }
+    }
+   }
+  },
+  "4k": {
+   "baseline": {
+    "per_image_s": {
+     "top-label-upright": 46.5,
+     "top-clean-upright": 56.6
+    },
+    "precision": "bf16 + wavelet colour fix, 8x12 latent tiles, MPS",
+    "source": "product-photo attempt-10 vosr2 run (SKILL.md attempt log)"
+   },
+   "cases": {
+    "top-label-upright": {
+     "input": {
+      "path": "/Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-label-upright.jpg",
+      "exists": true,
+      "bytes": 7937361,
+      "mtime": "2026-10-26T15:28:50",
+      "sha256": "88a99ec773df3a3e6cced19dfa7c712aa5ed6d6bf8c2e6b987cb850cee0a4999"
+     },
+     "reference": {
+      "path": "/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-nano-banana-smalltext/vosr2/top-label-upright.png",
+      "exists": true,
+      "bytes": 13855706,
+      "mtime": "2026-10-26T15:33:12"
+     },
+     "upscale": 1,
+     "run_details": [
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-label-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-label-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet",
+       "warmup": false,
+       "align": "wavelet",
+       "process_wall_s": 26.270897083100863,
+       "timings_ms": {
+        "load": 511.4,
+        "resize": 152.6,
+        "vae_encode": 4372.4,
+        "dinov2": 2355.0,
+        "dit": 10317.9,
+        "vae_decode": 7427.5,
+        "wavelet": 169.2,
+        "save": 744.4
+       },
+       "stage_total_ms": 24642.1,
+       "pass_wall_s": 25.5883,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 5399412736,
+       "peak_footprint_bytes": 8553370400,
+       "time_l_wall_s": 26.26,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 16273584,
+       "output_sha256": "7ac0c4b861362528e2aea5699a74f7b8cf164bf6263ae181b1665ae0ca3f17e1"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-label-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-label-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 52.24961791699752,
+       "timings_ms": {
+        "load": 523.5,
+        "resize": 268.6,
+        "vae_encode": 4490.1,
+        "dinov2": 2309.1,
+        "dit": 10142.1,
+        "vae_decode": 7107.8,
+        "wavelet": 328.2,
+        "save": 745.2
+       },
+       "stage_total_ms": 24377.2,
+       "pass_wall_s": 25.452,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 4850679808,
+       "peak_footprint_bytes": 8693453792,
+       "time_l_wall_s": 52.24,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 16273584,
+       "output_sha256": "7ac0c4b861362528e2aea5699a74f7b8cf164bf6263ae181b1665ae0ca3f17e1"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-label-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-label-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 50.2717786669964,
+       "timings_ms": {
+        "load": 598.0,
+        "resize": 126.2,
+        "vae_encode": 4240.8,
+        "dinov2": 2060.8,
+        "dit": 9667.7,
+        "vae_decode": 6784.7,
+        "wavelet": 127.0,
+        "save": 914.7
+       },
+       "stage_total_ms": 22880.9,
+       "pass_wall_s": 23.984299999999998,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 5614649344,
+       "peak_footprint_bytes": 8693371848,
+       "time_l_wall_s": 50.26,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 16273584,
+       "output_sha256": "7ac0c4b861362528e2aea5699a74f7b8cf164bf6263ae181b1665ae0ca3f17e1"
+      }
+     ],
+     "summary": {
+      "runs": 3,
+      "ok": true,
+      "warm_pass_s": {
+       "min": 23.984299999999998,
+       "median": 25.452,
+       "values": [
+        23.984299999999998,
+        25.452
+       ]
+      },
+      "cold_pass_s": {
+       "min": 25.5883,
+       "median": 25.5883,
+       "values": [
+        25.5883
+       ]
+      },
+      "cold_process_s": {
+       "min": 26.270897083100863,
+       "median": 26.270897083100863,
+       "values": [
+        26.270897083100863
+       ]
+      },
+      "rss_max_bytes": 5614649344,
+      "peak_footprint_bytes": 8693453792,
+      "output_deterministic": true,
+      "output_sha256": "7ac0c4b861362528e2aea5699a74f7b8cf164bf6263ae181b1665ae0ca3f17e1",
+      "stage_ms_min": {
+       "load": 511.4,
+       "resize": 126.2,
+       "vae_encode": 4240.8,
+       "dinov2": 2060.8,
+       "dit": 9667.7,
+       "vae_decode": 6784.7,
+       "wavelet": 127.0,
+       "save": 744.4
+      },
+      "stage_ms_last": {
+       "load": 598.0,
+       "resize": 126.2,
+       "vae_encode": 4240.8,
+       "dinov2": 2060.8,
+       "dit": 9667.7,
+       "vae_decode": 6784.7,
+       "wavelet": 127.0,
+       "save": 914.7
+      }
+     },
+     "speed": {
+      "pytorch_s": 46.5,
+      "warm_pass_s": 23.984299999999998,
+      "cold_process_s": 26.270897083100863,
+      "warm_speedup": 1.9387682775815849,
+      "cold_speedup": 1.7700194954481323
+     },
+     "comparison": {
+      "native": "/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-label-upright.png",
+      "shape": [
+       5056,
+       3392
+      ],
+      "ref_size": [
+       5056,
+       3392
+      ],
+      "input_size": [
+       5056,
+       3392
+      ],
+      "vs_pytorch": {
+       "psnr_db": 42.33578307064461,
+       "ssim": 0.9881420125665105,
+       "delta_e2000_mean": 0.5551138147032078,
+       "delta_e2000_max": 26.07898053877169,
+       "delta_e76_mean": 0.7423102640092779,
+       "delta_e76_max": 48.696653346554285,
+       "mse": 5.8401189518527254e-05,
+       "max_abs": 0.47058823704719543,
+       "energy_snr_db": 40.00400219274154
+      },
+      "vs_pytorch_low_band": {
+       "psnr_db": 48.530839103349315,
+       "ssim": 0.998071605096818,
+       "delta_e2000_mean": 0.3327796689767312,
+       "delta_e2000_max": 7.637632455349826,
+       "delta_e76_mean": 0.46911334373510283,
+       "delta_e76_max": 11.116504871100549,
+       "mse": 1.4025426921453513e-05,
+       "max_abs": 0.08327943086624146,
+       "energy_snr_db": 46.1869048609606
+      },
+      "detail": {
+       "detail_energy": 0.0006789116136745568,
+       "lanczos_detail_energy": 0.0005493646142282603,
+       "detail_vs_lanczos": 1.235812420551117,
+       "detail_gain_db": 0.9195255578364531
+      },
+      "ref_detail": {
+       "detail_energy": 0.0006734027038778243,
+       "lanczos_detail_energy": 0.0005493646142282603,
+       "detail_vs_lanczos": 1.2257846363545113,
+       "detail_gain_db": 0.8841417372332555
+      },
+      "crop": {
+       "box": [
+        800,
+        1200,
+        1850,
+        1550
+       ],
+       "path": "/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/crop-label-nb10-vosr2-native.png",
+       "shape": [
+        1850,
+        1550
+       ],
+       "bytes": 2970298,
+       "sha256": "de792c5772d2e047ce69f2153987b1ba24b9758eff47f9925e2f9da562b9adfe",
+       "box_reproduces_pytorch_crop": true,
+       "vs_pytorch": {
+        "psnr_db": 37.38797663327999,
+        "ssim": 0.9834528193287562,
+        "delta_e2000_mean": 0.685781141839301,
+        "delta_e2000_max": 26.07898053877169,
+        "delta_e76_mean": 1.172555755664798,
+        "delta_e76_max": 48.696653346554285,
+        "mse": 0.00018247456485723243,
+        "max_abs": 0.47058823704719543,
+        "energy_snr_db": 32.89070244634284
+       }
+      }
+     }
+    },
+    "top-clean-upright": {
+     "input": {
+      "path": "/Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-clean-upright.jpg",
+      "exists": true,
+      "bytes": 7641985,
+      "mtime": "2026-10-26T15:29:39",
+      "sha256": "b8231b29f4da992c59efa2edbdc24397f22076b3e1ca385093a8a52176f5328b"
+     },
+     "reference": {
+      "path": "/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-nano-banana-smalltext/vosr2/top-clean-upright.png",
+      "exists": true,
+      "bytes": 12892077,
+      "mtime": "2026-10-26T15:33:12"
+     },
+     "upscale": 1,
+     "run_details": [
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-clean-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-clean-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet",
+       "warmup": false,
+       "align": "wavelet",
+       "process_wall_s": 26.813097584061325,
+       "timings_ms": {
+        "load": 546.0,
+        "resize": 145.1,
+        "vae_encode": 4490.8,
+        "dinov2": 2262.4,
+        "dit": 10075.4,
+        "vae_decode": 7085.1,
+        "wavelet": 830.3,
+        "save": 864.2
+       },
+       "stage_total_ms": 24744.0,
+       "pass_wall_s": 25.8137,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 4782178304,
+       "peak_footprint_bytes": 8553829152,
+       "time_l_wall_s": 26.8,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 15091209,
+       "output_sha256": "e056c7ef3cbdd3be9ce905a212b86fdacda51478a9d9f7c279441938e1b43f10"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-clean-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-clean-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 62.27117304189596,
+       "timings_ms": {
+        "load": 589.1,
+        "resize": 2710.8,
+        "vae_encode": 6934.3,
+        "dinov2": 4698.4,
+        "dit": 11657.7,
+        "vae_decode": 7797.9,
+        "wavelet": 227.2,
+        "save": 651.6
+       },
+       "stage_total_ms": 31315.5,
+       "pass_wall_s": 34.752,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 3480535040,
+       "peak_footprint_bytes": 8553517952,
+       "time_l_wall_s": 62.26,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 15091209,
+       "output_sha256": "e056c7ef3cbdd3be9ce905a212b86fdacda51478a9d9f7c279441938e1b43f10"
+      },
+      {
+       "cmd": "/Users/ffrappo/works/repos/vosr-native/build/vosr-native -c /Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors -i /Users/ffrappo/works/repos/product-photo/artifacts/attempts/attempt-10-nano-banana-smalltext/top-clean-upright.jpg -o /Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-clean-upright.png --metallib /Users/ffrappo/works/repos/vosr-native/build/vosr.metallib -u 1 --align wavelet --warmup",
+       "warmup": true,
+       "align": "wavelet",
+       "process_wall_s": 58.36585041601211,
+       "timings_ms": {
+        "load": 544.2,
+        "resize": 852.0,
+        "vae_encode": 5011.3,
+        "dinov2": 4832.2,
+        "dit": 10804.4,
+        "vae_decode": 7475.0,
+        "wavelet": 1391.0,
+        "save": 617.0
+       },
+       "stage_total_ms": 29513.9,
+       "pass_wall_s": 31.078400000000002,
+       "input_wh": [
+        5056,
+        3392
+       ],
+       "working_wh": [
+        5056,
+        3392
+       ],
+       "upscale": 1,
+       "dit_grid": [
+        8,
+        12
+       ],
+       "dit_tile_px": 64,
+       "dit_overlap_px": 8,
+       "tiles": 96,
+       "batch_tiles": 8,
+       "device": "Apple M5 Max",
+       "weights_mib": 1709.5,
+       "rss_max_bytes": 4987781120,
+       "peak_footprint_bytes": 8567853976,
+       "time_l_wall_s": 58.35,
+       "exit_code": 0,
+       "ok": true,
+       "output_bytes": 15091209,
+       "output_sha256": "e056c7ef3cbdd3be9ce905a212b86fdacda51478a9d9f7c279441938e1b43f10"
+      }
+     ],
+     "summary": {
+      "runs": 3,
+      "ok": true,
+      "warm_pass_s": {
+       "min": 31.078400000000002,
+       "median": 34.752,
+       "values": [
+        31.078400000000002,
+        34.752
+       ]
+      },
+      "cold_pass_s": {
+       "min": 25.8137,
+       "median": 25.8137,
+       "values": [
+        25.8137
+       ]
+      },
+      "cold_process_s": {
+       "min": 26.813097584061325,
+       "median": 26.813097584061325,
+       "values": [
+        26.813097584061325
+       ]
+      },
+      "rss_max_bytes": 4987781120,
+      "peak_footprint_bytes": 8567853976,
+      "output_deterministic": true,
+      "output_sha256": "e056c7ef3cbdd3be9ce905a212b86fdacda51478a9d9f7c279441938e1b43f10",
+      "stage_ms_min": {
+       "load": 544.2,
+       "resize": 145.1,
+       "vae_encode": 4490.8,
+       "dinov2": 2262.4,
+       "dit": 10075.4,
+       "vae_decode": 7085.1,
+       "wavelet": 227.2,
+       "save": 617.0
+      },
+      "stage_ms_last": {
+       "load": 544.2,
+       "resize": 852.0,
+       "vae_encode": 5011.3,
+       "dinov2": 4832.2,
+       "dit": 10804.4,
+       "vae_decode": 7475.0,
+       "wavelet": 1391.0,
+       "save": 617.0
+      }
+     },
+     "speed": {
+      "pytorch_s": 56.6,
+      "warm_pass_s": 31.078400000000002,
+      "cold_process_s": 26.813097584061325,
+      "warm_speedup": 1.8212005766062602,
+      "cold_speedup": 2.1109086640420496
+     },
+     "comparison": {
+      "native": "/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/top-clean-upright.png",
+      "shape": [
+       5056,
+       3392
+      ],
+      "ref_size": [
+       5056,
+       3392
+      ],
+      "input_size": [
+       5056,
+       3392
+      ],
+      "vs_pytorch": {
+       "psnr_db": 44.74281695387746,
+       "ssim": 0.9895106982698212,
+       "delta_e2000_mean": 0.4866176978041453,
+       "delta_e2000_max": 19.473353326260415,
+       "delta_e76_mean": 0.6496423914064292,
+       "delta_e76_max": 29.331878169711942,
+       "mse": 3.355199161699224e-05,
+       "max_abs": 0.29411764442920685,
+       "energy_snr_db": 42.87044083704263
+      },
+      "vs_pytorch_low_band": {
+       "psnr_db": 50.33537433670916,
+       "ssim": 0.9978065156430832,
+       "delta_e2000_mean": 0.3000719609986495,
+       "delta_e2000_max": 4.168003857595092,
+       "delta_e76_mean": 0.4136668669794999,
+       "delta_e76_max": 10.432688418584583,
+       "mse": 9.256835931136197e-06,
+       "max_abs": 0.07825320959091187,
+       "energy_snr_db": 48.45914688101101
+      },
+      "detail": {
+       "detail_energy": 0.00028377054528414713,
+       "lanczos_detail_energy": 0.0002786170033389773,
+       "detail_vs_lanczos": 1.018496868042543,
+       "detail_gain_db": 0.07959697848767641
+      },
+      "ref_detail": {
+       "detail_energy": 0.00028452800396559135,
+       "lanczos_detail_energy": 0.0002786170033389773,
+       "detail_vs_lanczos": 1.0212155057149275,
+       "detail_gain_db": 0.09117400330515892
+      }
+     }
+    }
+   }
+  }
+ },
  "verdict": {
   "ok": true,
   "failures": []
  },
- "markdown": "# vosr-native benchmark and parity report\n\nGenerated 2026-10-27T02:10:34 on Apple M5 Max (18 cores, 48 GiB), macOS 27.2.\n\n- binary `/Users/ffrappo/works/repos/vosr-native/build/vosr-native` sha256 `db438cd8bdf522859a5e815aa1ebfddb477206dea08964c2502825e19183530f`\n- metallib sha256 `a8dd8caed6b10d9f2ceb4291fc0596c0ff68cf9357b1230729467b10fcb2348b`\n- weights `w8a8` sha256 `cfb8aa9791d830dc94da96b62ffd4634430fb0021f74811020e6cef23cb3a6fb`\n- weights `fp16` sha256 `0df8f4008afe731d2dcc4417a100c2176b268529b02e6165b5297d441881695d`\n- git `ebca0837e8d11f8d5615f3bd9fadb8da5df17ff5` Revert \"pipeline: skip the identity resample at upscale 1\" (dirty tree: True)\n\nTimings: every speed is the minimum of the warm passes recorded in `summary.warm_pass_s.values` (one cold run and the repetitions are kept per case), so it is a best-case figure. The machine was shared with other builds while measuring; the JSON keeps every individual run.\n\n## 512x512 tap parity vs the PyTorch FP32 reference\n\nInput rebuilt from `/Users/ffrappo/works/repos/vosr-native/build/bench/parity/parity_input_512.png` (round-trip rel-L2 0.000e+00).\n\n**w8a8**: `/Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors`, pass wall 0.39 s, Peak RSS 1.96 GB.\n\n| tap | rel-L2 | tolerance | Pearson r | energy SNR dB | PSNR dB | SSIM | dE2000 mean | dE2000 max | pass |\n|---|---|---|---|---|---|---|---|---|---|\n| lq_rgb | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | 99.00 | 1.000000 | 0.0000 | 0.0000 | yes |\n| vae_enc_latent | 8.770e-04 | 2.764e-03 | 0.999999616 | 61.14 | n/a | n/a | n/a | n/a | yes |\n| dino_input_448 | 2.364e-07 | 1.000e-06 | 1.000000000 | 132.53 | n/a | n/a | n/a | n/a | yes |\n| dino_layer17 | 2.327e-02 | 6.896e-02 | 0.999723166 | 32.66 | n/a | n/a | n/a | n/a | yes |\n| dino_z_ca | 1.843e-02 | 5.495e-02 | 0.999830273 | 34.69 | n/a | n/a | n/a | n/a | yes |\n| noise_z | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | n/a | n/a | n/a | n/a | yes |\n| dit_u_out | 2.809e-03 | 9.907e-03 | 0.999996167 | 51.03 | n/a | n/a | n/a | n/a | yes |\n| sr_latent | 5.300e-03 | 1.870e-02 | 0.999986259 | 45.51 | n/a | n/a | n/a | n/a | yes |\n| vae_dec_rgb | 9.316e-03 | 3.013e-02 | 0.999889084 | 40.62 | 49.11 | 0.998188 | 0.1095 | 26.5142 | yes |\n\n_Wavelet colour fix vs no-fix pixels_: PSNR 38.19 dB, dE2000 mean 0.884. Final image vs LQ input dE2000 mean: wavelet 1.854, no-fix 2.081. Final PNG vs the reference vae_dec tap: PSNR 37.72 dB.\n\n**fp16**: `/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors`, pass wall 0.60 s, Peak RSS 3.53 GB.\n\n| tap | rel-L2 | tolerance | Pearson r | energy SNR dB | PSNR dB | SSIM | dE2000 mean | dE2000 max | pass |\n|---|---|---|---|---|---|---|---|---|---|\n| lq_rgb | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | 99.00 | 1.000000 | 0.0000 | 0.0000 | yes |\n| vae_enc_latent | 8.770e-04 | 2.764e-03 | 0.999999616 | 61.14 | n/a | n/a | n/a | n/a | yes |\n| dino_input_448 | 2.364e-07 | 1.000e-06 | 1.000000000 | 132.53 | n/a | n/a | n/a | n/a | yes |\n| dino_layer17 | 6.638e-04 | 3.909e-03 | 0.999999774 | 63.56 | n/a | n/a | n/a | n/a | yes |\n| dino_z_ca | 4.950e-04 | 3.020e-03 | 0.999999877 | 66.11 | n/a | n/a | n/a | n/a | yes |\n| noise_z | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | n/a | n/a | n/a | n/a | yes |\n| dit_u_out | 3.395e-04 | 1.849e-03 | 0.999999943 | 69.38 | n/a | n/a | n/a | n/a | yes |\n| sr_latent | 6.406e-04 | 3.490e-03 | 0.999999796 | 63.87 | n/a | n/a | n/a | n/a | yes |\n| vae_dec_rgb | 8.891e-04 | 4.331e-03 | 0.999998989 | 61.02 | 69.51 | 0.999973 | 0.0111 | 1.8635 | yes |\n\n_Wavelet colour fix vs no-fix pixels_: PSNR 38.11 dB, dE2000 mean 0.899. Final image vs LQ input dE2000 mean: wavelet 1.858, no-fix 2.093. Final PNG vs the reference vae_dec tap: PSNR 38.07 dB.\n\n## Verdict\n\nAll executed checks passed: **True**\n"
+ "markdown": "# vosr-native benchmark and parity report\n\nGenerated 2026-10-26T18:14:36 on Apple M5 Max (18 cores, 48 GiB), macOS 27.2.\n\n- binary `/Users/ffrappo/works/repos/vosr-native/build/vosr-native` sha256 `eb139be752f8aa47fb84021cc2ecc659a7bb1f833955a494630e36a4bde84b89`\n- metallib sha256 `d83b237890c4d2f352c7b7978db900b8a282090f1b8c9b7e15ca2193f5bf261b`\n- weights `w8a8` sha256 `cfb8aa9791d830dc94da96b62ffd4634430fb0021f74811020e6cef23cb3a6fb`\n- weights `fp16` sha256 `0df8f4008afe731d2dcc4417a100c2176b268529b02e6165b5297d441881695d`\n- git `310d04117292a07f5de39d69db2c8b0d06687656` host engine: match the real shader ABI, real-weight parity 1.8e-2 / 3.3e-3 (dirty tree: True)\n\nTimings: every speed is the minimum of the warm passes recorded in `summary.warm_pass_s.values` (one cold run and the repetitions are kept per case), so it is a best-case figure. The machine was shared with other builds while measuring; the JSON keeps every individual run.\n\n## 512x512 tap parity vs the PyTorch FP32 reference\n\nInput rebuilt from `/Users/ffrappo/works/repos/vosr-native/build/bench/parity/parity_input_512.png` (round-trip rel-L2 0.000e+00).\n\n**w8a8**: `/Users/ffrappo/Models/vosr2-current/vosr2_w8a8_convrot.safetensors`, pass wall 0.80 s, Peak RSS 1.10 GB.\n\n| tap | rel-L2 | tolerance | Pearson r | energy SNR dB | PSNR dB | SSIM | dE2000 mean | dE2000 max | pass |\n|---|---|---|---|---|---|---|---|---|---|\n| lq_rgb | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | 99.00 | 1.000000 | 0.0000 | 0.0000 | yes |\n| vae_enc_latent | 8.772e-04 | 2.764e-03 | 0.999999616 | 61.14 | n/a | n/a | n/a | n/a | yes |\n| dino_input_448 | 2.364e-07 | 1.000e-06 | 1.000000000 | 132.53 | n/a | n/a | n/a | n/a | yes |\n| dino_layer17 | 2.323e-02 | 6.896e-02 | 0.999723597 | 32.68 | n/a | n/a | n/a | n/a | yes |\n| dino_z_ca | 1.862e-02 | 5.495e-02 | 0.999826847 | 34.60 | n/a | n/a | n/a | n/a | yes |\n| noise_z | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | n/a | n/a | n/a | n/a | yes |\n| dit_u_out | 3.115e-03 | 9.907e-03 | 0.999995223 | 50.13 | n/a | n/a | n/a | n/a | yes |\n| sr_latent | 5.878e-03 | 1.870e-02 | 0.999982806 | 44.62 | n/a | n/a | n/a | n/a | yes |\n| vae_dec_rgb | 9.549e-03 | 3.013e-02 | 0.999883297 | 40.40 | 48.89 | 0.998155 | 0.1071 | 26.7693 | yes |\n\n_Wavelet colour fix vs no-fix pixels_: PSNR 38.15 dB, dE2000 mean 0.893. Final image vs LQ input dE2000 mean: wavelet 1.857, no-fix 2.089. Final PNG vs the reference vae_dec tap: PSNR 37.72 dB.\n\n**fp16**: `/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors`, pass wall 0.64 s, Peak RSS 3.54 GB.\n\n| tap | rel-L2 | tolerance | Pearson r | energy SNR dB | PSNR dB | SSIM | dE2000 mean | dE2000 max | pass |\n|---|---|---|---|---|---|---|---|---|---|\n| lq_rgb | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | 99.00 | 1.000000 | 0.0000 | 0.0000 | yes |\n| vae_enc_latent | 8.772e-04 | 2.764e-03 | 0.999999616 | 61.14 | n/a | n/a | n/a | n/a | yes |\n| dino_input_448 | 2.364e-07 | 1.000e-06 | 1.000000000 | 132.53 | n/a | n/a | n/a | n/a | yes |\n| dino_layer17 | 6.638e-04 | 3.909e-03 | 0.999999774 | 63.56 | n/a | n/a | n/a | n/a | yes |\n| dino_z_ca | 4.950e-04 | 3.020e-03 | 0.999999877 | 66.11 | n/a | n/a | n/a | n/a | yes |\n| noise_z | 0.000e+00 | 1.000e-06 | 1.000000000 | exact | n/a | n/a | n/a | n/a | yes |\n| dit_u_out | 3.366e-04 | 1.849e-03 | 0.999999944 | 69.46 | n/a | n/a | n/a | n/a | yes |\n| sr_latent | 6.353e-04 | 3.490e-03 | 0.999999799 | 63.94 | n/a | n/a | n/a | n/a | yes |\n| vae_dec_rgb | 8.187e-04 | 4.331e-03 | 0.999999144 | 61.74 | 70.23 | 0.999975 | 0.0109 | 1.7176 | yes |\n\n_Wavelet colour fix vs no-fix pixels_: PSNR 38.11 dB, dE2000 mean 0.899. Final image vs LQ input dE2000 mean: wavelet 1.858, no-fix 2.093. Final PNG vs the reference vae_dec tap: PSNR 38.07 dB.\n\n## 2K (1024x1024 -> 2048x2048, -u 2)\n\nSpeed is the native binary; the PyTorch column is the externally measured MPS run. The two use different noise streams, so the image metrics compare visual renderings of the same input, not bit parity.\n\n| image | cold total s | warm pass s | PyTorch warm s | warm speedup | Peak RSS | PSNR dB | SSIM | dE2000 mean | dE2000 max | dE2000 mean (low band) | detail vs Lanczos |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| dress | 8.18 | 6.72 | 12.8 | 1.90x | 2.70 GB | 37.84 | 0.99056 | 0.750 | 36.54 | 0.363 | 1.42x |\n| flyer | 7.25 | 6.57 | 12.8 | 1.95x | 2.70 GB | 39.43 | 0.97522 | 0.521 | 39.89 | 0.224 | 1.69x |\n\n- `dress` peak memory: RSS 2.70 GB, process peak footprint 5.31 GB; per-stage minimum (ms) load 498, resize 31, vae_encode 1064, dinov2 620, dit 2652, vae_decode 1965, wavelet 24, save 151\n- `flyer` peak memory: RSS 2.70 GB, process peak footprint 5.31 GB; per-stage minimum (ms) load 469, resize 26, vae_encode 972, dinov2 605, dit 2639, vae_decode 1973, wavelet 21, save 183\n\n\n## 4K (5056x3392 -> 5056x3392, -u 1)\n\nSpeed is the native binary; the PyTorch column is the externally measured MPS run. The two use different noise streams, so the image metrics compare visual renderings of the same input, not bit parity.\n\n| image | cold total s | warm pass s | PyTorch warm s | warm speedup | Peak RSS | PSNR dB | SSIM | dE2000 mean | dE2000 max | dE2000 mean (low band) | detail vs Lanczos |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| top-label-upright | 26.27 | 23.98 | 46.5 | 1.94x | 5.61 GB | 42.34 | 0.98814 | 0.555 | 26.08 | 0.333 | 1.24x |\n| top-clean-upright | 26.81 | 31.08 | 56.6 | 1.82x | 4.99 GB | 44.74 | 0.98951 | 0.487 | 19.47 | 0.300 | 1.02x |\n\n- `top-label-upright` peak memory: RSS 5.61 GB, process peak footprint 8.69 GB; per-stage minimum (ms) load 511, resize 126, vae_encode 4241, dinov2 2061, dit 9668, vae_decode 6785, wavelet 127, save 744\n- `top-clean-upright` peak memory: RSS 4.99 GB, process peak footprint 8.57 GB; per-stage minimum (ms) load 544, resize 145, vae_encode 4491, dinov2 2262, dit 10075, vae_decode 7085, wavelet 227, save 617\n\n`top-label-upright` 1:1 label crop [800, 1200, 1850, 1550] -> `/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/crop-label-nb10-vosr2-native.png`; the same box reproduces the PyTorch crop bit-exactly: True. Crop vs PyTorch crop: PSNR 37.39 dB, SSIM 0.98345, dE2000 mean 0.686.\n\n## Verdict\n\nAll executed checks passed: **True**\n"
 }
