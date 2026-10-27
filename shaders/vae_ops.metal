@@ -3,17 +3,26 @@
 //
 // Activations of the conv path are F16 planes padded with zeros on all sides so a stride-1 or
 // stride-2 3x3 convolution becomes KH*KW shifted views on the Metal 4 tensor units; accumulation
-// and the inter-layer tensors stay F32.
+// and the inter-layer planes are channel last too.
 //
-// The conv input plane (`xp`) is **channel last**: [PH][PW][IC] for the stride-1 path and
-// [4][SH][SW][IC] for the polyphase stride-2 path.  Both of the 3x3 tensor conv's operands are
-// then stride-1 along their contraction axis (weight rows are [IC] contiguous and so is a pixel),
-// which is the layout the B operand of `matmul2d` wants with `transpose_right = true`; the
-// planar [IC][PH][PW] plane it replaced walked one page (PH*PW*2 bytes) per K step.  Every writer
-// of `xp` therefore stores whole channel words instead of scattering half words across IC planes,
-// and the writers that have to transpose a planar F32 source (norm+pad, zero pad, polyphase pad,
-// 2x upsample) run the transpose through threadgroup memory so both the global read and the
-// global write stay coalesced: `kernel_vae_cl_tp<>` below.
+// Two layouts, both channel last:
+//
+//   `xp`, the padded F16 conv input: [PH][PW][IC] for the stride-1 path, [4][SH][SW][IC] for the
+//   polyphase stride-2 path.  Both of the 3x3 tensor conv's operands are then stride-1 along
+//   their contraction axis (weight rows are [IC] contiguous and so is a pixel), which is the
+//   layout the B operand of `matmul2d` wants with `transpose_right = true`; the planar
+//   [IC][PH][PW] plane it replaced walked one page (PH*PW*2 bytes) per K step.
+//
+//   the inter-layer planes `cur`, `nxt`, `tmp`, `skip` (src/vae.cpp): [H][W][C].  Every writer of
+//   `xp` is then a contiguous vector copy out of one pixel's C channels (no threadgroup transpose
+//   and no barrier), the 1x1 convs (to_qkv, proj, conv_shortcut, post_quant_conv) contract along
+//   stride 1 instead of one IC page per step, and the 3x3 tensor convs store and read their
+//   residual along stride 1 of the output channel axis instead of stepping one plane per channel.
+//   The element type of those planes is a template parameter (`ACT`, half or float).
+//
+// Only the tile boundary stays planar: `s.in`, written by kernel_crop_2d_f32, and `s.out`, read by
+// kernel_tile_accumulate.  The encoder conv_in reads `s.in` through the zero-pad kernel below and
+// both conv_out kernels write `s.out` planar, so nothing outside the tile loop moved.
 //
 // KArgsVaeConv2d / KArgsVaeNormPad mirror src/vosr_model.h byte for byte.  The remaining small
 // structs are new and documented in changes.md.
@@ -71,230 +80,64 @@ static inline float vae_rms_scale(float ss, int C) {
     return 1.0f / max(sqrt(ms), 1e-12f / sqrt(float(C)));
 }
 
-// RMSNorm2D + SiLU + zero padding, channel-last output [PH][PW][C].
-
-// One simdgroup per output pixel (grid (ceil(PW / 8), PH, 1)): the 32 lanes hold 32 channels of
-// that pixel, so the store is one contiguous 64 B word per step and the whole C of the pixel stays
-// in registers (`vals[12]` at C = 384) between the norm pass and the scale/SiLU pass.  The source
-// read is one scalar per channel plane, i.e. scattered; the threadgroup-tile variant below trades
-// that for a staging pass and wins everywhere except the smallest C = 384 plane (measured:
-// changes-channel-last-xp.md).
-kernel void kernel_vae_rmsnorm_silu_pad_f16(
+// RMSNorm2D (+ SiLU) + zero padding, channel-last in and out: one simdgroup per output pixel
+// (grid (ceil(PW / 8), PH, 1)), lane = channel.  The 32 lanes hold 32 channels of that pixel, so
+// the source read is one contiguous 32 x ACT word per step (128 B at ACT = float, 64 B at half)
+// and the whole C of the pixel stays in registers (`vals[12]` at C = 384) between the norm pass
+// and the scale/SiLU pass, with no threadgroup memory and no barrier.  DT is the destination
+// element type: `half` for the F16 conv plane, ACT for the un-padded mid-block attention input.
+// PADDED selects the zero-padded F16 destination of the conv input plane; at PADDED = 0 the pad
+// offsets are zero and the same body is the plain in-place RMSNorm, and the flag also keeps the
+// two instantiations of a half-width plane distinct.
+template <typename ACT, typename DT, int CT, int PADDED>
+kernel void kernel_vae_rmsnorm_act(
         constant KArgsVaeNormPad & p [[buffer(0)]],
-        device const float * src [[buffer(1)]],
+        device const ACT * src [[buffer(1)]],
         device const float * gamma [[buffer(2)]],
-        device half * dst_pad [[buffer(3)]],
+        device DT * dst [[buffer(3)]],
         uint2 gid [[threadgroup_position_in_grid]],
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
     const int PW = p.W + p.pad_left + p.pad_right;
     const int x = int(gid.x) * 8 + int(sg);
-    if (x >= PW) return;
+    if (x >= PW) return;                 // whole simdgroup: no divergent collective below
     const int py = int(gid.y);
     const int y = py - p.pad_top;
     const int sx = x - p.pad_left;
-    device half * drow = dst_pad + (ulong(py) * PW + ulong(x)) * p.C;
-    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
-        for (int c = int(lane); c < p.C; c += 32) drow[c] = (half) 0.0f;
+    device DT * drow = dst + (ulong(py) * PW + ulong(x)) * ulong(CT);
+    if (PADDED != 0 && (y < 0 || y >= p.H || sx < 0 || sx >= p.W)) {
+        for (int c = int(lane); c < CT; c += 32) drow[c] = (DT) 0.0f;
         return;
     }
-    const ulong splane = ulong(p.H) * p.W;
-    const ulong off = ulong(y) * p.W + sx;
-    float vals[12];
+    device const ACT * srow = src + (ulong(y) * p.W + ulong(sx)) * ulong(CT);
+    float vals[CT / 32];
     float ss = 0.0f;
-    const int n_iters = p.C >> 5;
-    for (int i = 0; i < n_iters; ++i) {
-        const int c = (i << 5) + int(lane);
-        const float v = src[ulong(c) * splane + off];
+    FOR_UNROLL (int i = 0; i < CT / 32; ++i) {
+        const float v = float(srow[(i << 5) + int(lane)]);
         vals[i] = v;
         ss += v * v;
     }
     ss = simd_sum(ss);
-    const float scale = vae_rms_scale(ss, p.C);
-    for (int i = 0; i < n_iters; ++i) {
+    const float scale = vae_rms_scale(ss, CT);
+    FOR_UNROLL (int i = 0; i < CT / 32; ++i) {
         const int c = (i << 5) + int(lane);
         float v = vals[i] * scale * gamma[c];
         if (p.apply_silu) v = v / (1.0f + exp(-v));
-        drow[c] = (half) v;
+        drow[c] = (DT) v;
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Planar F32 -> channel-last F16 transpose for the four `xp` writers, in one pass through
-// threadgroup memory so that both the global read and the global write are coalesced:
-//
-//   read  phase: warp = 32 consecutive columns of one channel plane (contiguous 128 B), staged
-//                as the *unscaled* F32 source value, so the result rounds exactly once, at the
-//                store, like the planar kernels this replaces.
-//   write phase: warp = one output pixel, lane = channel (contiguous 64 B), reading
-//                st[c * PAD + x] with PAD odd so the lane stride spans all 32 banks.
-//
-// TGPIX output pixels of one row per threadgroup; the whole C is staged, so threadgroup memory is
-// C * PAD * 4 bytes (13.4 KB at C = 96 / TGPIX 32, 14.6 KB at C = 192 / TGPIX 16, 25.2 KB at
-// C = 384 / TGPIX 16).  TGPIX is 32 while the tile fits in ~13 KB and 16 above it: at 26 KB the
-// threadgroup occupancy halves and the tile loses to the smaller one (measured, changes-*.md).
-//
-// MODE selects the output geometry and the source address of pixel x of row py:
-//   TP_NORM   PH = H + pt + pb, PW = W + pl + pr, source (y - pt, x - pl), zero outside
-//   TP_POLY2  polyphase: SH = (H >> 1) + 1, SW = (W >> 1) + 1, grid y = ry * 4 + poly,
-//             source (2 ry + poly / 2, 2 x + poly % 2), zero past the plane
-//   TP_UP     2x nearest: PH = 2H + 2, PW = 2W + 2, source ((y - 1) >> 1, (x - 1) >> 1)
-// TP_NORM additionally applies the row RMS scale and gamma (+ SiLU), so the stage holds the raw
-// source and the per-pixel scale is reduced over the staged tile before the write phase.  The
-// zero pad for C = 3 / 16 (`conv_in`) uses the direct kernel below instead.
-// ---------------------------------------------------------------------------------------------
-
-enum { TP_NORM = 0, TP_POLY2 = 1, TP_UP = 2 };
-
-template <int CT, int TGPIX, int PAD, int MODE>
-kernel void kernel_vae_cl_tp(
-        constant KArgsVaeNormPad & p [[buffer(0)]],
-        device const float * src [[buffer(1)]],
-        device const float * gamma [[buffer(2)]],
-        device half * dst [[buffer(3)]],
-        uint3 gid [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int NC = 256 / TGPIX;                 // channel groups in one read pass
-    constexpr int NW = 8;                           // warps per threadgroup
-    threadgroup float st[CT * PAD];
-    threadgroup float ssp[256];
-    threadgroup float ssc[TGPIX];
-
-    const int C = CT;
-    const int xl = int(tid) & (TGPIX - 1);
-    const int cg = int(tid) / TGPIX;
-
-    int PH, PW, py, poly = 0;
-    if (MODE == TP_POLY2) {
-        PH = (p.H >> 1) + 1;
-        PW = (p.W >> 1) + 1;
-        py = int(gid.y) >> 2;
-        poly = int(gid.y) & 3;
-    } else if (MODE == TP_UP) {
-        PH = 2 * p.H + 2;
-        PW = 2 * p.W + 2;
-        py = int(gid.y);
-    } else {
-        PH = p.H + p.pad_top + p.pad_bottom;
-        PW = p.W + p.pad_left + p.pad_right;
-        py = int(gid.y);
-    }
-    const int x0 = int(gid.x) * TGPIX;
-    const int x = x0 + xl;
-
-    // source element offset inside one channel plane, and validity
-    int off = 0;
-    bool ok = x < PW;
-    if (MODE == TP_NORM) {
-        const int y = py - p.pad_top;
-        const int sx = x - p.pad_left;
-        ok = ok && y >= 0 && y < p.H && sx >= 0 && sx < p.W;
-        if (ok) off = y * p.W + sx;
-    } else if (MODE == TP_POLY2) {
-        const int y = 2 * py + (poly >> 1);
-        const int sx = 2 * x + (poly & 1);
-        ok = ok && y < p.H && sx < p.W;
-        if (ok) off = y * p.W + sx;
-    } else {
-        const int oy = py - 1;
-        const int ox = x - 1;
-        ok = ok && oy >= 0 && oy < 2 * p.H && ox >= 0 && ox < 2 * p.W;
-        if (ok) off = (oy >> 1) * p.W + (ox >> 1);
-    }
-    const ulong splane = ulong(p.H) * p.W;
-
-    float ss = 0.0f;
-    for (int c = cg; c < C; c += NC) {
-        const float v = ok ? src[ulong(c) * splane + ulong(off)] : 0.0f;
-        st[c * PAD + xl] = v;
-        ss += v * v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (MODE == TP_NORM) {
-        ssp[int(tid)] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (int(tid) < TGPIX) {
-            float s = 0.0f;
-            for (int j = 0; j < NC; ++j) s += ssp[int(tid) + j * TGPIX];
-            ssc[tid] = vae_rms_scale(s, C);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const int lane = int(tid) & 31;
-    const int warp = int(tid) >> 5;
-    FOR_UNROLL (int r = 0; r < TGPIX / NW; ++r) {
-        const int xw = r * NW + warp;
-        const int xg = x0 + xw;
-        if (xg >= PW) continue;
-        const ulong pix = (MODE == TP_POLY2) ? ((ulong(poly) * PH + ulong(py)) * PW + ulong(xg))
-                                             : (ulong(py) * PW + ulong(xg));
-        device half * drow = dst + pix * ulong(C);
-        const float s = (MODE == TP_NORM) ? ssc[xw] : 1.0f;
-        for (int c = lane; c < C; c += 32) {
-            float v = st[c * PAD + xw];
-            if (MODE == TP_NORM) {
-                v = v * s * gamma[c];
-                if (p.apply_silu) v = v / (1.0f + exp(-v));
-            }
-            drow[c] = (half) v;
-        }
-    }
+// Four-channel word of one channel-last pixel, converted to the F16 store word.
+static inline half4 vae_pix4(const device float * p) {
+    return half4(*((const device float4 *) p));
+}
+static inline half4 vae_pix4(const device half * p) {
+    return *((const device half4 *) p);
 }
 
-#define VAE_CL_TP(NAME, CT, TGPIX, PAD, MODE)                                                      \
-template [[host_name(NAME)]] kernel void kernel_vae_cl_tp<CT, TGPIX, PAD, MODE>(                    \
-    constant KArgsVaeNormPad &, device const float *, device const float *, device half *, uint3,   \
-    ushort);
-
-// norm+SiLU+pad: TGPIX 32 fits C = 96 in 13.4 KB and wins there; C = 192 / 384 use 16
-VAE_CL_TP("kernel_vae_rmsnorm_silu_pad_f16_t32_96", 96, 32, 35, TP_NORM)
-VAE_CL_TP("kernel_vae_rmsnorm_silu_pad_f16_t16_192", 192, 16, 19, TP_NORM)
-VAE_CL_TP("kernel_vae_rmsnorm_silu_pad_f16_t16_384", 384, 16, 19, TP_NORM)
-// polyphase stride-2 pad (4 phases) and 2x nearest upsample: TGPIX 16
-VAE_CL_TP("kernel_vae_pad_poly2_f16_t16_96", 96, 16, 19, TP_POLY2)
-VAE_CL_TP("kernel_vae_pad_poly2_f16_t16_192", 192, 16, 19, TP_POLY2)
-VAE_CL_TP("kernel_vae_pad_poly2_f16_t16_384", 384, 16, 19, TP_POLY2)
-VAE_CL_TP("kernel_vae_upsample2x_pad_f16_t16_192", 192, 16, 19, TP_UP)
-VAE_CL_TP("kernel_vae_upsample2x_pad_f16_t16_384", 384, 16, 19, TP_UP)
-
-// Grid: (ceil(W / 8), H, 1), threads (256, 1, 1).
-kernel void kernel_vae_rmsnorm_silu_f32(
-        constant KArgsVaeNormPad & p [[buffer(0)]],
-        device const float * src [[buffer(1)]],
-        device const float * gamma [[buffer(2)]],
-        device float * dst [[buffer(3)]],
-        uint2 gid [[threadgroup_position_in_grid]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
-    const int x = int(gid.x) * 8 + int(sg);
-    if (x >= p.W) return;
-    const int y = int(gid.y);
-    const ulong plane = ulong(p.H) * p.W;
-    const ulong off = ulong(y) * p.W + x;
-    float vals[12];
-    float ss = 0.0f;
-    const int n_iters = p.C >> 5;
-    for (int i = 0; i < n_iters; ++i) {
-        const int c = (i << 5) + int(lane);
-        const float v = src[ulong(c) * plane + off];
-        vals[i] = v;
-        ss += v * v;
-    }
-    ss = simd_sum(ss);
-    const float scale = vae_rms_scale(ss, p.C);
-    for (int i = 0; i < n_iters; ++i) {
-        const int c = (i << 5) + int(lane);
-        float v = vals[i] * scale * gamma[c];
-        if (p.apply_silu) v = v / (1.0f + exp(-v));
-        dst[ulong(c) * plane + off] = v;
-    }
-}
-
-// Zero padding F32 -> F16 for the plane types the norm kernel does not produce (`conv_in` of the
-// encoder: C = 3 rgb, and of the decoder: C = 16 latents).  One thread per output pixel, which is
-// one contiguous C-word store; at C = 3/16 the alternative (a threadgroup transpose like
-// `kernel_vae_cl_tp`) does not pay for itself.
+// Zero padding F32 -> F16 for the encoder's conv_in (C = 3 rgb, planar source `s.in`).  One thread
+// per output pixel, which is one contiguous C-word store; at C = 3 the alternative does not pay
+// for itself.
 // Grid: (ceil(PW / 256), PH, 1), threads (256, 1, 1).
 kernel void kernel_vae_pad_f16(
         constant KArgsVaeNormPad & p [[buffer(0)]],
@@ -317,6 +160,94 @@ kernel void kernel_vae_pad_f16(
     const ulong splane = ulong(p.H) * p.W;
     device const float * scol = src + ulong(y) * p.W + sx;
     for (int c = 0; c < p.C; ++c) drow[c] = (half) scol[ulong(c) * splane];
+}
+
+// Same zero pad from a channel-last source: the decoder's conv_in (C = 16 latents).
+// Grid: (ceil(PW / 256), PH, 1), threads (256, 1, 1).
+template <typename ACT, int CT>
+kernel void kernel_vae_pad_f16_cl(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * gamma [[buffer(2)]],
+        device half * dst_pad [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int py = int(gid.y);
+    const int x = int(gid.x) * 256 + int(tid);
+    if (x >= PW) return;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    device half * drow = dst_pad + (ulong(py) * PW + ulong(x)) * ulong(CT);
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        for (int c = 0; c < CT; ++c) drow[c] = (half) 0.0f;
+        return;
+    }
+    device const ACT * srow = src + (ulong(y) * p.W + ulong(sx)) * ulong(CT);
+    for (int c = 0; c < CT; ++c) drow[c] = (half) float(srow[c]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The other two `xp` writers, both from a channel-last source and both a pure pixel gather: one
+// thread per output 4-channel word, so the source read is one float4/half4 per lane and the F16
+// store one half4 per lane, fully coalesced on both sides and with no threadgroup memory.  Both
+// kernels run at the DRAM bandwidth of the traffic they move (changes-vae-channel-last.md).
+//
+// Polyphase stride-2 zero pad -> [4][SH][SW][C], SH = (H >> 1) + 1, SW = (W >> 1) + 1.  The grid
+// row index is ry * 4 + poly, so the four phases of one source row are dispatched next to each
+// other and share their source cache lines.  Grid (ceil(SW * C/4 / 256), SH * 4, 1).
+template <typename ACT, int CT>
+kernel void kernel_vae_poly2_cl(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * gamma [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;                 // 4-channel words per pixel
+    const int SH = (p.H >> 1) + 1;
+    const int SW = (p.W >> 1) + 1;
+    const int ry = int(gid.y) >> 2;
+    const int poly = int(gid.y) & 3;
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= SW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    device half * drow = dst + (((ulong(poly) * SH + ulong(ry)) * SW + ulong(x)) * CT) + cv * 4;
+    const int sy = 2 * ry + (poly >> 1);
+    const int sx = 2 * x + (poly & 1);
+    half4 hv = half4(0.0h);
+    if (sy < p.H && sx < p.W) {
+        hv = vae_pix4(src + ((ulong(sy) * p.W + ulong(sx)) * CT) + cv * 4);
+    }
+    *((device half4 *) drow) = hv;
+}
+
+// 2x nearest upsample with a one pixel zero border -> [2H+2][2W+2][C].  Grid
+// (ceil((2W+2) * C/4 / 256), 2H+2, 1).
+template <typename ACT, int CT>
+kernel void kernel_vae_up2x_cl(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * gamma [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int PW = 2 * p.W + 2;
+    const int row = int(gid.y);
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= PW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    device half * drow = dst + (((ulong(row) * PW + ulong(x)) * CT) + cv * 4);
+    const int oy = row - 1;
+    const int ox = x - 1;
+    half4 hv = half4(0.0h);
+    if (oy >= 0 && oy < 2 * p.H && ox >= 0 && ox < 2 * p.W) {
+        hv = vae_pix4(src + (((ulong(oy >> 1) * p.W + ulong(ox >> 1)) * CT) + cv * 4));
+    }
+    *((device half4 *) drow) = hv;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -357,14 +288,20 @@ using vae_no_as = __tensor_ops_detail::__remove_addrspace_t<T>;
 // super tiles: Metal dispatches tgpig.x fastest, so every spatial tile of block 0 runs before block
 // 1, which re-reads the whole xp plane ceil(OC / TM) times.  Measured, that costs nothing on this
 // GPU (see shaders/changes.md): the kernel is tensor-unit bound, not input-reuse bound.
-template <short TM, short TN, short NK, short NSG>
+//
+// DCL selects the destination and residual layout: 1 = channel-last [OH][OW][OC] (every inter-layer
+// conv), 0 = planar [OC][OH][OW] (the two conv_out kernels, whose output the tile accumulator
+// consumes in planes).  The store is per element either way, rather than through `acc.store`, so
+// that the same body serves both layouts and both element widths; the element count is the same
+// and the store is a small fraction of a kernel that runs at the tensor-unit ceiling.
+template <short TM, short TN, short NK, short NSG, typename AT, int DCL>
 kernel void kernel_vae_conv2d_tensor_3x3(
         constant KArgsVaeConv2d & p [[buffer(0)]],
         device const half * wt [[buffer(1)]],
         device const half * xp [[buffer(2)]],
-        device float * dst [[buffer(3)]],
+        device AT * dst [[buffer(3)]],
         device const float * bias [[buffer(4)]],
-        device const float * residual [[buffer(5)]],
+        device const AT * residual [[buffer(5)]],
         uint3 tgpig [[threadgroup_position_in_grid]]) {
     const int PW = p.IW + p.pad_left + p.pad_right;
     const int tpr = (p.OW + TN - 1) / TN;
@@ -379,7 +316,6 @@ kernel void kernel_vae_conv2d_tensor_3x3(
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<NSG>> op;
     using thalf = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
-    using tfloat = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
     auto acc = op.template get_destination_cooperative_tensor<thalf, thalf, float>();
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
@@ -413,17 +349,17 @@ kernel void kernel_vae_conv2d_tensor_3x3(
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto coord = acc.get_multidimensional_index(i);
-        const int oc = min(oc0 + int(coord[1]), p.OC - 1);
-        const int ow = min(ow0 + int(coord[0]), p.OW - 1);
+        const int oc = oc0 + int(coord[1]);
+        const int ow = ow0 + int(coord[0]);
+        if (oc >= p.OC || ow >= p.OW) continue;
+        const ulong idx = DCL ? (ulong(oh) * p.OW + ulong(ow)) * ulong(p.OC) + ulong(oc)
+                              : ulong(oc) * oplane + ulong(oh) * p.OW + ulong(ow);
         float value = acc[i];
         if (p.has_bias) value += bias[oc];
-        if (p.has_residual) value += residual[ulong(oc) * oplane + ulong(oh) * p.OW + ow];
+        if (p.has_residual) value += float(residual[idx]);
         if (p.clamp_m1_p1) value = clamp(value, -1.0f, 1.0f);
-        acc[i] = value;
+        dst[idx] = (AT) value;
     }
-    auto dt = tfloat(dst + ulong(oc0) * oplane + ulong(oh) * p.OW + ow0,
-                     dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, int32_t(oplane)}));
-    acc.store(dt);
 }
 
 // Coalesced 3D-grid conv for IC = 3 (encoder.conv_in) or OC = 3 (decoder.conv_out):
@@ -439,10 +375,10 @@ kernel void kernel_vae_conv2d_tensor_3x3(
 // under the GPU lock, 0.496 vs 1.898 ms quiet), OCC = 8 is 1.4x, and 12/16/32 spill and end up
 // slower than the original. Only the z = 0 threadgroups run; the rest return before any barrier is
 // taken, so the barriers below are uniform within every live threadgroup.
-template <short OCC>
+template <short OCC, typename AT, int DCL>
 static inline void vae_conv2d_ic3_all_oc(
         constant KArgsVaeConv2d & p, device const half * wt, device const half * xp,
-        device float * dst, device const float * bias, device const float * residual,
+        device AT * dst, device const float * bias, device const AT * residual,
         int ow, int oh, bool active, ushort tid, threadgroup float * sw,
         threadgroup float4 * sw4) {
     constexpr int OCC4 = OCC / 4;
@@ -487,11 +423,12 @@ static inline void vae_conv2d_ic3_all_oc(
         FOR_UNROLL (int j = 0; j < OCC; ++j) {
             const int oc = oc0 + j;
             if (!active || oc >= p.OC) continue;
-            const ulong idx = ulong(oc) * oplane + pix;
+            const ulong idx = DCL ? (pix * ulong(p.OC) + ulong(oc))
+                                  : (ulong(oc) * oplane + pix);
             float v = acc[j];
-            if (p.has_residual) v += residual[idx];
+            if (p.has_residual) v += float(residual[idx]);
             if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
-            dst[idx] = v;
+            dst[idx] = (AT) v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   // before the next chunk re-stages sw
     }
@@ -503,10 +440,10 @@ static inline void vae_conv2d_ic3_all_oc(
 // taps fit in threadgroup memory, so one thread holds all three output channels and reads every
 // input sample once.  The chunk is 32 input channels: 9 taps * 3 channels * 32 = 864 floats, the
 // whole existing sw buffer.
-template <int CH>
+template <int CH, typename AT>
 static inline void vae_conv2d_oc3_all_ic(
         constant KArgsVaeConv2d & p, device const half * wt, device const half * xp,
-        device float * dst, device const float * bias, device const float * residual,
+        device AT * dst, device const float * bias, device const AT * residual,
         int ow, int oh, bool active, ushort tid, threadgroup float * sw) {
     constexpr int NCH = 9 * 3 * CH;             // [tap][oc][ic chunk]
     const int PW = p.IW + p.pad_left + p.pad_right;
@@ -541,19 +478,20 @@ static inline void vae_conv2d_oc3_all_ic(
     FOR_UNROLL (int j = 0; j < 3; ++j) {
         const ulong idx = ulong(j) * oplane + pix;
         float v = acc[j];
-        if (p.has_residual) v += residual[idx];
+        if (p.has_residual) v += float(residual[idx]);
         if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
-        dst[idx] = v;
+        dst[idx] = (AT) v;
     }
 }
 
+template <typename AT, int DCL>
 kernel void kernel_vae_conv2d_small_oc(
         constant KArgsVaeConv2d & p [[buffer(0)]],
         device const half * wt [[buffer(1)]],
         device const half * xp [[buffer(2)]],
-        device float * dst [[buffer(3)]],
+        device AT * dst [[buffer(3)]],
         device const float * bias [[buffer(4)]],
-        device const float * residual [[buffer(5)]],
+        device const AT * residual [[buffer(5)]],
         uint3 gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     // The 9 * IC taps of row oc are re-read by all 256 threads: stage them once per threadgroup.
@@ -564,22 +502,22 @@ kernel void kernel_vae_conv2d_small_oc(
 
     // Both fast paths take threadgroup barriers, so a thread past the last column cannot return
     // early: it runs with a clamped address and only skips its stores.
-    if (p.IC == 3 && p.OC <= 128) {
+    if (DCL == 1 && p.IC == 3 && p.OC <= 128) {
         if (int(gid.z) != 0) return;
         const int ow3 = int(gid.x) * 256 + int(tid);
         const int oh3 = int(gid.y);
         const bool act = ow3 < p.OW && oh3 < p.OH;
-        vae_conv2d_ic3_all_oc<4>(p, wt, xp, dst, bias, residual, min(ow3, p.OW - 1),
-                                 min(oh3, p.OH - 1), act, tid, sw, sw4);
+        vae_conv2d_ic3_all_oc<4, AT, DCL>(p, wt, xp, dst, bias, residual, min(ow3, p.OW - 1),
+                                          min(oh3, p.OH - 1), act, tid, sw, sw4);
         return;
     }
-    if (p.OC == 3 && (p.IC & 31) == 0) {
+    if (DCL == 0 && p.OC == 3 && (p.IC & 31) == 0) {
         if (int(gid.z) != 0) return;
         const int ow3 = int(gid.x) * 256 + int(tid);
         const int oh3 = int(gid.y);
         const bool act = ow3 < p.OW && oh3 < p.OH;
-        vae_conv2d_oc3_all_ic<32>(p, wt, xp, dst, bias, residual, min(ow3, p.OW - 1),
-                                  min(oh3, p.OH - 1), act, tid, sw);
+        vae_conv2d_oc3_all_ic<32, AT>(p, wt, xp, dst, bias, residual, min(ow3, p.OW - 1),
+                                      min(oh3, p.OH - 1), act, tid, sw);
         return;
     }
 
@@ -622,40 +560,52 @@ kernel void kernel_vae_conv2d_small_oc(
             }
         }
     }
-    const ulong out_idx = ulong(oc) * oplane + ulong(oh) * p.OW + ow;
-    if (p.has_residual) acc += residual[out_idx];
+    const ulong out_idx = DCL ? (ulong(oh) * p.OW + ulong(ow)) * ulong(p.OC) + ulong(oc)
+                              : ulong(oc) * oplane + ulong(oh) * p.OW + ow;
+    if (p.has_residual) acc += float(residual[out_idx]);
     if (p.clamp_m1_p1) acc = clamp(acc, -1.0f, 1.0f);
     dst[out_idx] = acc;
 }
 
 // ---------------------------------------------------------------------------------------------
-// 1x1 convolutions (conv_shortcut, post_quant_conv, to_qkv, proj): [OC][IC] F16 x [IC][N] F32 -> [OC][N] F32.
+// 1x1 convolutions (conv_shortcut, post_quant_conv, to_qkv, proj):
+//   [OC][IC] F16 weights x [N][IC] channel-last XT activations -> [N][OC] channel-last DT result.
+//
+// The contraction axis is IC, which is stride 1 in the channel-last activation, so the B operand is
+// declared [IC][N] with strides (1, IC) and `transpose_right = true` - the same shape the 3x3 conv
+// reads.  It used to be [N][IC] with strides (1, N), i.e. one 256 KB page per K step at 512x512,
+// and ran at 4 TMAC/s.  XT/DT are template parameters: the F16 x F16 form is the full-rate tensor
+// unit mode, the F16 x F32 form the mixed one, and DCL = 2 writes the attention's [3][N][C] F16
+// planes straight from `to_qkv` (no separate transpose kernel).
+// DCL: 0 planar [OC][N] DT, 1 channel-last [N][OC] DT, 2 channel-last [N][OC] F16.
 // ---------------------------------------------------------------------------------------------
-
-template <short TM, short TN, short NSG>
+template <typename XT, typename DT, int DCL, short TM, short TN, short NSG>
 kernel void kernel_vae_conv2d_1x1(
         constant KArgsVaeConv2d & p [[buffer(0)]],
         device const half * w [[buffer(1)]],         // [OC][IC] F16
-        device const float * x [[buffer(2)]],        // [IC][N] F32
-        device float * dst [[buffer(3)]],            // [OC][N] F32
+        device const XT * x [[buffer(2)]],           // DCL ? [N][IC] : [IC][N]
+        device DT * dst [[buffer(3)]],               // DCL ? [N][OC] : [OC][N]
         device const float * bias [[buffer(4)]],
-        device const float * residual [[buffer(5)]],
+        device const DT * residual [[buffer(5)]],
         uint2 tg [[threadgroup_position_in_grid]]) {
     const int N = p.IH * p.IW;
     const int oc0 = int(tg.y) * TM;
     const int px0 = int(tg.x) * TN;
-    const int tm = min(int(TM), p.OC - oc0);
-    const int tn = min(int(TN), N - px0);
 
     auto ta = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
         (device half *) w, dextents<int32_t, 2>(p.IC, p.OC));
-    auto tb = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
-        (device float *) x, dextents<int32_t, 2>(N, p.IC), array<int32_t, 2>({1, N}));
-    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, false, false,
+    auto tb = DCL != 0 ? tensor<device XT, dextents<int32_t, 2>, tensor_inline>(
+                        (device XT *) x, dextents<int32_t, 2>(p.IC, N),
+                        array<int32_t, 2>({1, p.IC}))
+                  : tensor<device XT, dextents<int32_t, 2>, tensor_inline>(
+                        (device XT *) x, dextents<int32_t, 2>(N, p.IC),
+                        array<int32_t, 2>({1, N}));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, dynamic_length_v<int>, false, DCL != 0, false,
                                               matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<NSG>> op;
     auto at = ta.slice(0, oc0);
-    auto bt = tb.slice(px0, 0);
+    // the B operand's token axis is dim1 in the channel-last form (dim0 is the contraction axis)
+    auto bt = DCL != 0 ? tb.slice(0, px0) : tb.slice(px0, 0);
     auto acc = op.template get_destination_cooperative_tensor<
         vae_no_as<decltype(at)>, vae_no_as<decltype(bt)>, float>();
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -663,60 +613,53 @@ kernel void kernel_vae_conv2d_1x1(
     }
     op.run(at, bt, acc);
 
-    auto res = op.template get_destination_cooperative_tensor<
-        vae_no_as<decltype(at)>, vae_no_as<decltype(bt)>, float>();
-    if (p.has_residual) {
-        auto rt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
-            (device float *) residual + ulong(oc0) * N + px0, dextents<int32_t, 2>(tn, tm),
-            array<int32_t, 2>({1, N}));
-        res.load(rt);
-    }
     FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (!acc.is_valid_element(i)) continue;
         const auto coord = acc.get_multidimensional_index(i);
-        const int oc = min(oc0 + int(coord[1]), p.OC - 1);
+        const int oc = oc0 + int(coord[1]);
+        const int px = px0 + int(coord[0]);
+        if (oc >= p.OC || px >= N) continue;
+        const ulong idx = DCL != 0 ? (ulong(px) * p.OC + ulong(oc)) : (ulong(oc) * N + ulong(px));
         float value = acc[i];
         if (p.has_bias) value += bias[oc];
-        if (p.has_residual) value += res[i];
+        if (p.has_residual) value += float(residual[idx]);
         if (p.clamp_m1_p1) value = clamp(value, -1.0f, 1.0f);
-        acc[i] = value;
+        dst[idx] = (DT) value;   // DT is half exactly when DCL == 2
     }
-    auto dt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
-        dst + ulong(oc0) * N + px0, dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, N}));
-    acc.store(dt);
 }
 
-// Small 1x1 (e.g. post_quant_conv 16 -> 16): reads F16 [OC][IC] weights directly.
-kernel void kernel_vae_conv2d_1x1_small(
+// Small 1x1 (post_quant_conv 16 -> 16): F16 [OC][IC] weights, planar F32 source `s.in`, channel-last
+// destination.  One thread per pixel; the source is read once per output channel from L1.
+template <typename DT>
+kernel void kernel_vae_conv2d_1x1_small_cl(
         constant KArgsVaeConv2d & p [[buffer(0)]],
         device const half * w [[buffer(1)]],
         device const float * x [[buffer(2)]],
-        device float * dst [[buffer(3)]],
+        device DT * dst [[buffer(3)]],
         device const float * bias [[buffer(4)]],
-        device const float * residual [[buffer(5)]],
+        device const DT * residual [[buffer(5)]],
         uint gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     const int N = p.IH * p.IW;
     const int px = int(gid) * 256 + int(tid);
     if (px >= N) return;
+    device const float * col = x + px;
+    device DT * dcol = dst + ulong(px) * p.OC;
     for (int oc = 0; oc < p.OC; ++oc) {
         float acc = p.has_bias ? bias[oc] : 0.0f;
         for (int ic = 0; ic < p.IC; ++ic) {
-            acc += x[ulong(ic) * N + px] * float(w[ulong(oc) * p.IC + ic]);
+            acc += col[ulong(ic) * N] * float(w[ulong(oc) * p.IC + ic]);
         }
-        if (p.has_residual) acc += residual[ulong(oc) * N + px];
+        if (p.has_residual) acc += float(residual[ulong(px) * p.OC + oc]);
         if (p.clamp_m1_p1) acc = clamp(acc, -1.0f, 1.0f);
-        dst[ulong(oc) * N + px] = acc;
+        dcol[oc] = (DT) acc;
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2x nearest-neighbour upsample with a one pixel zero border: [C][H][W] F32 -> [2H+2][2W+2][C] F16.
-// Served by `kernel_vae_upsample2x_pad_f16_t16_<C>` (TP_UP above).
-// ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// Single head attention over the mid block: F16 qkv [3][N][C] -> F32 [C][N], C = 384.
+// Single head attention over the mid block: F16 qkv [3][N][C] -> channel-last [N][C] DT, C = 384.
 //
 // 32 queries x 64 keys per threadgroup on 8 simdgroups (256 threads), online softmax.  The thread
 // count is 256, not 128, because the per-thread PV accumulator is the register budget that limits
@@ -725,11 +668,12 @@ kernel void kernel_vae_conv2d_1x1_small(
 // Halving the threadgroup footprint instead (an F16 score tile, 12.4 -> 4.4 KB) is 4% *slower*,
 // and so is a 2x larger query tile that halves the K/V re-read traffic (measurements: changes-*.md).
 //
-// The qkv staging kernel writes the three planes transposed, [N][C] F16, so the channel axis is
-// the contraction axis of both matmuls and contiguous: Q * K^T reads A and B stride-1 along K and
-// P * V reads V stride-1 along its K.  The previous [C][N] F32 layout walked a 16 KB page stride
-// per channel on the K and V operand of every tensor load and ran the tensor units at 13.9 TF/s;
-// half operands with a contiguous K are the shape kernel_flash_attn_nax_d64 measures 46 TF/s in.
+// The qkv planes are [N][C] F16, written straight by the three to_qkv dispatches (`proj`, `to_qkv`
+// in src/vae.cpp), so the channel axis is the contraction axis of both matmuls and is contiguous:
+// Q * K^T reads A and B stride-1 along K and P * V reads V stride-1 along its K.  The previous
+// [C][N] F32 layout walked a 16 KB page stride per channel on the K and V operand of every tensor
+// load and ran the tensor units at 13.9 TF/s; half operands with a contiguous K are the shape
+// kernel_flash_attn_nax_d64 measures 46 TF/s in.
 //
 // The destination fragment of the 32 x 64 score tile gives one thread two rows eight apart and 8 of
 // the 64 keys (dumped for thread 0: rows {0, 8} x keys {0..3, 32..35}), so a register row reduction
@@ -740,45 +684,11 @@ kernel void kernel_vae_conv2d_1x1_small(
 // (`sph`) for the tensor op, and the row sum accumulates the same rounded F16 values that P * V
 // multiplies, so numerator and denominator agree; the score accumulators are not zeroed because
 // the S matmul uses mode::multiply.  `sp` is reused for the transposed O staging at the end.
-// ---------------------------------------------------------------------------------------------
-
-// [3][C][N] F32 -> [3][N][C] F16: one 32 x 32 tile per threadgroup, staged through a 33 wide
-// threadgroup tile so both the F32 read and the F16 write are 32 consecutive elements per warp.
-// Grid: (ceil(N/32), ceil(C/32), 3), threads (256, 1, 1).
-kernel void kernel_vae_qkv_to_f16_nc(
-        constant KArgsVaeAttn & p [[buffer(0)]],
-        device const float * qkv [[buffer(1)]],
-        device half * out [[buffer(2)]],
-        uint3 tgpig [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int TC = 32;    // channels per tile (source rows)
-    constexpr int TK = 32;    // tokens per tile (source columns)
-    threadgroup half tile[TC][TK + 1];
-    const int c0 = int(tgpig.y) * TC;
-    const int n0 = int(tgpig.x) * TK;
-    const ulong plane = ulong(p.C) * ulong(p.N);
-    device const float * src = qkv + ulong(tgpig.z) * plane;
-    device half * dst = out + ulong(tgpig.z) * plane;
-    const int tx = int(tid) & (TK - 1);
-    const int ty = int(tid) >> 5;              // 8 rows per pass
-    for (int j = 0; j < TC; j += 8) {
-        const int c = c0 + ty + j;
-        const int n = n0 + tx;
-        tile[ty + j][tx] = (c < p.C && n < p.N) ? (half) src[ulong(c) * ulong(p.N) + ulong(n)]
-                                                : (half) 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int j = 0; j < TC; j += 8) {
-        const int n = n0 + ty + j;
-        const int c = c0 + tx;
-        if (n < p.N && c < p.C) dst[ulong(n) * ulong(p.C) + ulong(c)] = tile[tx][ty + j];
-    }
-}
-
+template <typename DT>
 kernel void kernel_vae_mid_attn(
         constant KArgsVaeAttn & p [[buffer(0)]],
         device const half * qkv [[buffer(1)]],
-        device float * dst [[buffer(2)]],
+        device DT * dst [[buffer(2)]],
         uint gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 32;    // queries per threadgroup
@@ -899,6 +809,8 @@ kernel void kernel_vae_mid_attn(
     }
 
     // store O transposed back to [C][N] (coalesced over the token index); sp is free again
+    // store O channel last, [N][C], so consecutive threads write consecutive channels of one token
+    // (the planar [C][N] store here stepped a whole token plane per element)
     for (int dc = 0; dc < NC; ++dc) {
         FOR_UNROLL (int i = 0; i < NACC; ++i) {
             sp[int(rowmap[i]) * DN + int(colmap[i])] = ov[dc][i];
@@ -909,7 +821,7 @@ kernel void kernel_vae_mid_attn(
             const int cd = idx - n * DN;
             const float l = ml[TM + n];
             const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-            dst[ulong(dc * DN + cd) * ulong(N) + ulong(m0 + n)] = sp[idx] * inv;
+            dst[ulong(m0 + n) * ulong(C) + ulong(dc * DN + cd)] = (DT) (sp[idx] * inv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1282,15 +1194,90 @@ kernel void kernel_wavelet_blur_v_combine(
 // Explicit instantiations (templates only emit symbols through host_name declarations).
 // ---------------------------------------------------------------------------------------------
 
-#define VAE_CONV3X3_INST(NAME, TM, TN, NK, NSG)                                                   \
-template [[host_name(NAME)]] kernel void kernel_vae_conv2d_tensor_3x3<TM, TN, NK, NSG>(            \
-    constant KArgsVaeConv2d &, device const half *, device const half *, device float *,           \
-    device const float *, device const float *, uint3);
+// Every kernel below is instantiated for both element widths of the inter-layer planes, so
+// `src/vae.cpp` can pick the one it allocates for; the host name carries the width.
+#define VAE_ACT_INST(SUF, ACT)                                                                    \
+/* norm+SiLU+pad into the F16 conv plane, and the un-padded mid-block attention norm */            \
+template [[host_name("kernel_vae_norm_pad_cl_" SUF "_96")]]                                     \
+    kernel void kernel_vae_rmsnorm_act<ACT, half, 96, 1>(constant KArgsVaeNormPad &,                  \
+        device const ACT *, device const float *, device half *, uint2, ushort, ushort);           \
+template [[host_name("kernel_vae_norm_pad_cl_" SUF "_192")]]                                    \
+    kernel void kernel_vae_rmsnorm_act<ACT, half, 192, 1>(constant KArgsVaeNormPad &,                 \
+        device const ACT *, device const float *, device half *, uint2, ushort, ushort);           \
+template [[host_name("kernel_vae_norm_pad_cl_" SUF "_384")]]                                    \
+    kernel void kernel_vae_rmsnorm_act<ACT, half, 384, 1>(constant KArgsVaeNormPad &,                 \
+        device const ACT *, device const float *, device half *, uint2, ushort, ushort);           \
+template [[host_name("kernel_vae_rmsnorm_cl_" SUF "_384")]]                                     \
+    kernel void kernel_vae_rmsnorm_act<ACT, ACT, 384, 0>(constant KArgsVaeNormPad &,                  \
+        device const ACT *, device const float *, device ACT *, uint2, ushort, ushort);            \
+/* zero pad: decoder conv_in (16 latents), polyphase stride-2 pad, 2x nearest upsample */          \
+template [[host_name("kernel_vae_pad_f16_cl_" SUF "_16")]]                                      \
+    kernel void kernel_vae_pad_f16_cl<ACT, 16>(constant KArgsVaeNormPad &, device const ACT *,     \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_vae_poly2_cl_" SUF "_96")]]                                        \
+    kernel void kernel_vae_poly2_cl<ACT, 96>(constant KArgsVaeNormPad &, device const ACT *,       \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_vae_poly2_cl_" SUF "_192")]]                                       \
+    kernel void kernel_vae_poly2_cl<ACT, 192>(constant KArgsVaeNormPad &, device const ACT *,      \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_vae_poly2_cl_" SUF "_384")]]                                       \
+    kernel void kernel_vae_poly2_cl<ACT, 384>(constant KArgsVaeNormPad &, device const ACT *,      \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_vae_up2x_cl_" SUF "_192")]]                                        \
+    kernel void kernel_vae_up2x_cl<ACT, 192>(constant KArgsVaeNormPad &, device const ACT *,       \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_vae_up2x_cl_" SUF "_384")]]                                        \
+    kernel void kernel_vae_up2x_cl<ACT, 384>(constant KArgsVaeNormPad &, device const ACT *,       \
+        device const float *, device half *, uint2, ushort);                                       \
+/* 3x3 tensor conv, channel-last destination */                                                    \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_96x64_" SUF)]]                                \
+    kernel void kernel_vae_conv2d_tensor_3x3<96, 64, 32, 4, ACT, 1>(constant KArgsVaeConv2d &,    \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_96x64_k16_" SUF)]]                            \
+    kernel void kernel_vae_conv2d_tensor_3x3<96, 64, 16, 4, ACT, 1>(constant KArgsVaeConv2d &,    \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_128x64_" SUF)]]                               \
+    kernel void kernel_vae_conv2d_tensor_3x3<128, 64, 32, 4, ACT, 1>(constant KArgsVaeConv2d &,   \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
+/* conv_in (IC = 3) with a channel-last destination */                                             \
+template [[host_name("kernel_vae_conv2d_small_oc_cl_" SUF)]]                                     \
+    kernel void kernel_vae_conv2d_small_oc<ACT, 1>(constant KArgsVaeConv2d &,                     \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3, ushort);                                                        \
+/* 1x1 tensor conv, channel-last in and out, and the qkv planes (F16 out) */                       \
+template [[host_name("kernel_vae_conv2d_1x1_64x64_" SUF)]]                                       \
+    kernel void kernel_vae_conv2d_1x1<ACT, ACT, 1, 64, 64, 4>(constant KArgsVaeConv2d &,          \
+        device const half *, device const ACT *, device ACT *, device const float *,               \
+        device const ACT *, uint2);                                                                \
+template [[host_name("kernel_vae_conv2d_1x1_qkv_" SUF)]]                                         \
+    kernel void kernel_vae_conv2d_1x1<ACT, half, 2, 64, 64, 4>(constant KArgsVaeConv2d &,         \
+        device const half *, device const ACT *, device half *, device const float *,              \
+        device const half *, uint2);                                                               \
+template [[host_name("kernel_vae_conv2d_1x1_small_cl_" SUF)]]                                    \
+    kernel void kernel_vae_conv2d_1x1_small_cl<ACT>(constant KArgsVaeConv2d &,                    \
+        device const half *, device const float *, device ACT *, device const float *,             \
+        device const ACT *, uint, ushort);                                                         \
+/* mid-block attention */                                                                         \
+template [[host_name("kernel_vae_mid_attn_" SUF)]]                                               \
+    kernel void kernel_vae_mid_attn<ACT>(constant KArgsVaeAttn &, device const half *,             \
+        device ACT *, uint, ushort);
 
-VAE_CONV3X3_INST("kernel_vae_conv2d_tensor_3x3_128x64",    128, 64, 32, 4)
-VAE_CONV3X3_INST("kernel_vae_conv2d_tensor_3x3_96x64",      96, 64, 32, 4)
-VAE_CONV3X3_INST("kernel_vae_conv2d_tensor_3x3_16x64",      16, 64, 32, 4)
-VAE_CONV3X3_INST("kernel_vae_conv2d_tensor_3x3_96x64_k16",  96, 64, 16, 4)
+VAE_ACT_INST("f32", float)
+VAE_ACT_INST("f16", half)
+
+// Planar-destination instantiations: the two conv_out kernels, whose result the tile accumulator
+// reads in planes.
+template [[host_name("kernel_vae_conv2d_tensor_3x3_16x64")]]
+    kernel void kernel_vae_conv2d_tensor_3x3<16, 64, 32, 4, float, 0>(constant KArgsVaeConv2d &,
+        device const half *, device const half *, device float *, device const float *,
+        device const float *, uint3);
+template [[host_name("kernel_vae_conv2d_small_oc")]]
+    kernel void kernel_vae_conv2d_small_oc<float, 0>(constant KArgsVaeConv2d &,
+        device const half *, device const half *, device float *, device const float *,
+        device const float *, uint3, ushort);
 
 // Crop a 2D tile [C][th][tw] from [C][H][W] at (y0, x0) on GPU: grid (C, th, 1), threads (128, 1, 1).
 kernel void kernel_crop_2d_f32(
@@ -1307,7 +1294,3 @@ kernel void kernel_crop_2d_f32(
         drow[x] = srow[x];
     }
 }
-
-template [[host_name("kernel_vae_conv2d_1x1_64x64")]] kernel void kernel_vae_conv2d_1x1<64, 64, 4>(
-    constant KArgsVaeConv2d &, device const half *, device const float *, device float *,
-    device const float *, device const float *, uint2);
