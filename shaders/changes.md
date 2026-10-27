@@ -303,3 +303,192 @@ each other for the same input (verified on real w8a8 weights and real activation
   (1.8x to 2.4x faster); `small_oc` `IC=3,OC=96` 512x512 0.82x (1.22x faster), `IC=96,OC=3`
   0.96x at 512x512 and 0.99x to 1.08x at 1024x1024 (neutral); bicubic 0.99x to 1.05x (neutral).
   The wavelet pair dominates the image post-processing stage, the other two are unchanged.
+
+---
+
+# Subagent D: VAE mid attention F16, conv_out 96 -> 3, tile normalize grid, conv grid swizzle
+
+Scope: `shaders/vae_ops.metal` and `src/vae.cpp` only. Measured on the M5 Max through the real
+pipeline and the real checkpoints, under `fornace-gpu-lock`. Another lane's GPU work and a
+long-lived local inference server ran throughout, so absolute numbers move by 2-3x between runs;
+every ratio quoted below comes from an interleaved A/B in one window and is labelled by variant
+order rotation where it matters.
+
+## 1. `kernel_vae_mid_attn`: F16 tensor units on a contiguous `[3][N][C]` staging (1.48x)
+
+`to_qkv` produced `F32 [3C][N]` and the kernel wrapped Q/K/V as `tensor<device float, N x C>` with
+stride `(1, N)`, so the contraction axis (C) had a `N * 4 = 16 KB` stride between channels: the
+tensor unit's K walk was one page per channel, and the F32 tensor rate is half the F16 one.
+
+New `kernel_vae_qkv_to_f16_nc` (grid `(ceil(N/32), ceil(C/32), 3)`, 256 threads) transposes and
+casts the three planes into `F16 [3][N][C]`, staged into the `xp` scratch the attention block
+otherwise leaves idle (`3 * N * C` halves = 9.4 MB at N = 4096, C = 384, against the 102 MB `xp`).
+Both matmuls then read half operands with a stride-1 contraction axis, and P is written once as F16
+(`sph`, 4 KB) for `P * V` while the score tile stays F32 (`sp`) for the softmax statistics. The row
+sum accumulates the same rounded F16 values that `P * V` multiplies, so numerator and denominator
+agree.
+
+The layout rules the fp16 operands need (they are *not* the F32 ones, and getting them wrong
+silently produces garbage): an A operand is stride-1 along **K** when `transpose_left == false` and
+along **M** when it is transposed; a B operand is stride-1 along **N** untransposed and along **K**
+transposed; and the tensor's `dim0` is the descriptor's *second* index. With `[N][C]` (channel
+contiguous, i.e. K contiguous) that makes Q a plain `(M, K)` A, K a transposed `(N, K)` B and V a
+plain `(K, N)` B, all three declared `dims(C, N), strides(1, C)`:
+
+    desc_s = matmul2d_descriptor(TM, BK, dynamic, /*left*/ false, /*right*/ true,  false, multiply)
+    desc_o = matmul2d_descriptor(TM, DN, BK,      false,               false,          false, mma)
+    tq/tk/tv = tensor<device half>(base, dextents(C, N), array{1, C});  slices are (0, m0), (0, ic),
+                                                                        (dc * DN, ic)
+
+Measured, isolated back-to-back A/B of the real kernels and launch shape (C = 384, N = 4096, grid
+128 threadgroups, min of 16 interleaved dispatches, the new variant including its staging kernel):
+
+| variant | min ms | median ms |
+|---|---|---|
+| old: F32 `[C][N]`, page-strided K | 3.443 | 3.537 |
+| new: F16 `[N][C]` + transpose | **2.326** | 2.440 |
+
+1.48x, and the two paths differ by rel-L2 2.88e-4 (the F16 rounding, see the parity table below).
+The staging kernel itself is 0.070 ms (decode) / 0.090-0.161 ms (encode) per tile.
+
+It is not the 3.6x the shape change should give. 25.8 GFLOP in 2.33 ms is 11 TF/s, while the same
+F16 tensor ops run at 46 TF/s in `kernel_flash_attn_nax_d64`, and the old F32 version was already
+2x off its own 13.9 TF/s tensor rate. Both versions therefore spend most of their time outside the
+matmuls: a 12.4 KB threadgroup footprint (`sp` 8 KB + `sph` 4 KB) limits resident threadgroups,
+`ov[6][16]` (96 F32 accumulator registers) is a spill risk, and each of the 64 key blocks pays two
+barriers plus a 2048-element max/sum pass by 128 threads. The next step is a register softmax: the
+F16 destination fragment gives each thread 2 query rows x 8 keys (verified map:
+`(0,0..3),(8,0..3),(0,32..35),(8,32..35)`), so a row reduction is `xor 1, 2, 16` shuffles and `sp`
+can disappear, dropping the threadgroup footprint to 4.4 KB.
+
+## 2. `kernel_vae_conv2d_small_oc`: `OC == 3` accumulates every output channel (1.71x), plus `gz = 1`
+
+`decoder.conv_out` (96 -> 3) launched one threadgroup per output channel, so three z-groups each
+re-read the whole `96 x 514 x 514` F16 plane (150 MB at 512x512 for 50 MB of input). All
+`9 * 3 * 96 = 2592` taps fit in threadgroup memory, so the new `vae_conv2d_oc3_all_ic<32>` path
+stages 32 input channels x 9 taps x 3 outputs (864 floats, the whole existing `sw` buffer) per chunk
+and accumulates `acc0..acc2` from each input sample it reads once. `src/vae.cpp` now also launches
+`gz = 1` for both small-OC fast paths (`IC == 3 && OC <= 128`, `OC == 3 && IC % 32 == 0`), so the
+`OC - 1` dummy z-slices are not dispatched at all.
+
+Measured, isolated back-to-back A/B, 512x512, min of 16 interleaved dispatches:
+
+| variant | min ms | median ms |
+|---|---|---|
+| old: `gz = 3`, one output channel per group | 1.564 | 1.586 |
+| new: `gz = 1`, all three channels per thread | **0.914** | 0.976 |
+
+1.71x (not 3x): with 3x fewer input reads the kernel stops being bandwidth bound and becomes
+FMA/threadgroup-load bound (2592 FMA per pixel, one `sw` load per FMA). Padding the staged weight
+row to `float4` per 3 outputs and dropping the chunk to 24 channels would make it one 16 B
+threadgroup load per 3 FMA. Output differs from the old kernel only by fp32 summation order:
+288629 / 786432 values, max |d| 5.96e-6.
+
+Separately, both small-OC fast paths took their threadgroup barriers behind a
+`if (ow >= OW || oh >= OH) return;` guard, so any launch whose width is not a multiple of 256 (an
+untilated decode, the `decoder.conv_out` tail threadgroup) diverged around a barrier. Those threads
+now run with a clamped address and skip only their stores.
+
+## 3. `kernel_tile_normalize`: one threadgroup per 256 pixels of a channel (37x at 4K)
+
+The grid was `(C, 1, 1)`: three (or sixteen) threadgroups of 256 threads walked the whole canvas, so
+the 4K `5056x3392` composite normalisation ran 3 x 17.15 M pixels with 768 threads in flight. The
+kernel now takes `[[threadgroups_per_grid]]` / `[[threads_per_threadgroup]]` and, when
+`threadgroups_per_grid.y > 1`, normalises 256 consecutive pixels of channel `tgpig.y`; the
+`(C, 1, 1)` grid keeps the old plane walk, which is what `src/dit.cpp` still launches (unchanged).
+`src/vae.cpp` dispatches `(ceil(H*W/256), C, 1)`.
+
+Measured, isolated back-to-back A/B, min of 6-16 interleaved dispatches, bit-identical output
+(rel-L2 0.0):
+
+| canvas | old | new | |
+|---|---|---|---|
+| C=3 5056x3392 (4K decode) | 32.892 ms | **0.887 ms** | 37.1x |
+| C=3 512x512 | 0.371 ms | **0.009 ms** | 39.8x |
+| C=16 64x64 (encode latent) | 0.009 ms | **0.004 ms** | 2.4x |
+
+## 4. `kernel_vae_conv2d_tensor_3x3` grid swizzle: measured, no gain, not kept
+
+Three orders were implemented and instantiated side by side (identity; all `ceil(OC/TM)` blocks of
+one spatial tile adjacent; 8 spatial tiles x all blocks per super tile), each a bijection of the
+same `(spatial tile, block)` set, and verified bit-identical against a float64 CPU reference on all
+seven pipeline launch shapes (stride 1 and 2, `gy` 1/2/4) before any timing was taken.
+
+Tight interleaved A/B (all three variants dispatched back to back, own command buffer per dispatch,
+min/median of 16-30 samples per shape):
+
+| shape | identity | per-tile | 8-tile | note |
+|---|---|---|---|---|
+| IC 96 OC 192 256² gy2 | 0.442 | 0.443 | 0.440 | |
+| IC 192 OC 384 128² gy4 | 0.449 | 0.452 | 0.440 | |
+| IC 384 OC 384 64² gy4 | 0.251 | 0.241 | 0.238 | the most frequent dispatch |
+| IC 96 OC 96 512² gy1 | 0.898 | 0.900 | 0.893 | **control: identical code** |
+| IC 192 OC 192 256² gy2 | 0.894 | 0.906 | 0.869 | |
+| IC 384 OC 384 128² gy4 | 1.062 | 1.079 | 1.016 | |
+
+The `gy == 1` control runs the same instructions in all three variants, and it moved by 0.5-2.7%,
+which is the noise floor; no shape shows more than that outside noise, so the input-plane re-reads
+the swizzle was meant to remove are not on the critical path (the kernel is tensor-unit bound at
+12-24 TF/s). A pipeline 3-way (identity / per-tile / 8-tile, order rotated per round, 6 rounds,
+2K 25-tile case) put the VAE stages at 2477 / - / 2552 ms (min), i.e. identity best, so the
+swizzle was reverted and `kernel_vae_conv2d_tensor_3x3` keeps its plain `(tgpig.x, tgpig.y)` grid.
+
+## Pipeline effect of the three kept changes
+
+Interleaved whole-pipeline A/B against the same tree with the pre-change `vae.cpp` + `vae_ops.metal`
+(same checkpoint, same `--warmup` pass, variant order rotated per round), VAE stage times from the
+binary's own `timings` line:
+
+| case | variant | vae_encode | vae_decode | vae stages | stage_total |
+|---|---|---|---|---|---|
+| 2K, 25 tiles, 8 rounds | baseline | 836.9 / 879.9 | 1588.3 / 1602.8 | 2448.1 / 2479.3 | 4604.2 |
+| | this tree | **817.8 / 838.4** | **1485.2 / 1495.7** | **2317.9 / 2346.1** | **4528.0** |
+| 4K, 96 tiles, 3 rounds | baseline | 3835.2 / 4181.6 | 6582.6 / 6719.3 | 10417.8 / 11038.8 | 20476.0 |
+| | this tree | **3746.3 / 3799.5** | **6105.1 / 6564.9** | **9851.4 / 10364.4** | **19526.9** |
+
+(min / median ms). 2K: VAE stages -5.3% (min) / -5.4% (median). 4K: VAE stages -5.4% / -6.1%,
+stage total -4.6%, i.e. 0.57 s of the 10.4 s the two VAE stages cost at 4K. In one earlier window
+with much heavier background GPU load the same A/B measured -9.8% (min) on the VAE stages, because
+the pre-change kernels move more bytes and suffer more from contention; the quieter figure is the
+one quoted.
+
+## Verification
+
+`scripts/bench_and_verify.py --only parity` (512x512, reference input and noise, both checkpoints),
+`vae_enc_latent` and `vae_dec_rgb` against the published tolerances:
+
+| tap | W8A8 before -> after | FP16 before -> after | tolerance |
+|---|---|---|---|
+| `vae_enc_latent` | 8.7656e-4 -> 8.765e-4 | 8.77e-4 -> 8.765e-4 | 2.764e-3 |
+| `vae_dec_rgb` | 9.4449e-3 -> 9.223e-3 | 8.980e-4 -> 8.587e-4 | 3.013e-2 / 4.331e-3 |
+| `dit_u_out` | 3.1852e-3 -> 3.327e-3 | 3.469e-4 -> 3.308e-4 | 9.907e-3 / 1.849e-3 |
+
+All nine taps pass for both checkpoints (`Verdict: True`); `vae_dec_rgb` is slightly better than
+before in both variants and `vae_enc_latent` is unchanged to four digits, so the F16 attention does
+not move the published error.
+
+Independent kernel verification, real metallib and real launch shapes against float64 CPU
+references (a throwaway harness outside the tree, `~/works/scratch/vae-d/kern_test.mm`):
+
+| kernel | check | result |
+|---|---|---|
+| `kernel_vae_qkv_to_f16_nc` | every element vs `(half)` of the source, N = 4096 / 1024 | 0 mismatches |
+| `kernel_vae_mid_attn` | vs f64 CPU attention, C=384 N=4096 / 1024 | rel-L2 3.250e-4 / 3.259e-4 |
+| `kernel_vae_mid_attn` | uniform scores (Q=K=0) -> `mean(V)` | rel-L2 1.1e-7 |
+| `kernel_vae_mid_attn` | channel-constant V -> `O == V[c]` | rel-L2 4.8e-7 |
+| `kernel_vae_conv2d_small_oc` OC3 | 512x512 and 31x17 (partial tail) | rel-L2 2.911e-4 / 3.040e-4 |
+| `kernel_vae_conv2d_tensor_3x3_*` | 5 stride-1 shapes + 1 stride-2 (polyphase input) | rel-L2 1.84e-4 |
+| `kernel_tile_normalize` | chunked, `(C,1,1)` dit grid, plane < 256 | rel-L2 <= 4.8e-8 |
+
+## Not done here
+
+* A register softmax for `kernel_vae_mid_attn` (see 1.): removes the F32 score tile, 12.4 KB -> 4.4
+  KB of threadgroup memory, and the 2048-element stats pass. This is the remaining ~1.3 ms of that
+  kernel.
+* The 3x3 tensor conv's **B operand is still page strided**: `xp` is `[IC][PH][PW]`, so its K walk
+  is one `PH*PW*2` byte step per channel (532 KB at 512x512). This is the same defect 1. fixed for
+  the attention, on the kernel that is now 27 ms of the ~44 ms per-tile VAE kernel time (24 TF/s
+  measured against the 46 TF/s the F16 tensor units reach elsewhere). Fixing it means channel-last
+  `[PH][PW][IC]` staging, which touches all four plane writers and both conv strides, or
+  threadgroup double buffering of the current layout.
+* `float4`-packed weight rows in the `OC == 3` path (see 2.), worth another ~1.7x on that kernel.

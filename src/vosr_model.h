@@ -18,6 +18,16 @@ struct KArgsConvRotQuant {
     float eps;
 };
 
+// Kernel argument structs for the fused row kernels take `KArgsConvRotQuant`. Those kernels
+// pack several token rows into one threadgroup (shaders/convrot_gemm.metal, `ConvRotLane`):
+// 256 threads are 16 lane-groups of 16 values, one 256-value H256 block each, so a row of
+// k values uses ceil(k/256) lane-groups and the rest of the threadgroup takes the next row.
+// The dispatch grid is ceil(rows / convrot_rows_per_tg(k)), never `rows`.
+inline constexpr int convrot_rows_per_tg(int k) {
+    const int nb = (k + 255) / 256;
+    return nb >= 16 ? 1 : 16 / nb;
+}
+
 struct KArgsGemmI8ConvRot {
     int32_t k;
     int32_t n;

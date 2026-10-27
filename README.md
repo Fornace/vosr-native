@@ -112,11 +112,11 @@ tolerances are published numbers, not thresholds picked to pass.
 | --- | --- | --- |
 | `vae_enc_latent` | 8.77e-4 | 8.77e-4 |
 | `dino_input_448` | 2.36e-7 | 2.36e-7 |
-| `dino_layer17` | 2.32e-2 | 6.64e-4 |
-| `dino_z_ca` | 1.86e-2 | 4.95e-4 |
-| `dit_u_out` | 3.12e-3 | 3.37e-4 |
-| `sr_latent` | 5.88e-3 | 6.35e-4 |
-| `vae_dec_rgb` | 9.55e-3 (PSNR 48.89, SSIM 0.99816) | 8.19e-4 (PSNR 70.23, SSIM 0.99998) |
+| `dino_layer17` | 2.33e-2 | 6.64e-4 |
+| `dino_z_ca` | 1.84e-2 | 4.95e-4 |
+| `dit_u_out` | 2.81e-3 | 3.40e-4 |
+| `sr_latent` | 5.30e-3 | 6.41e-4 |
+| `vae_dec_rgb` | 9.32e-3 (PSNR 49.11, SSIM 0.99819) | 8.89e-4 (PSNR 69.51, SSIM 0.99997) |
 
 Tiled VAE with the GPU crop matches the reference `tiled_decode_latent` at rel-L2 7.16e-3, the
 same accuracy as the untiled path, and is bit identical to the old host copy path at one tile per
@@ -125,26 +125,27 @@ command buffer.
 ## Speed
 
 Apple M5 Max (18 cores, 48 GiB), macOS 27.2, W8A8 checkpoint, seed 42, wavelet fix.
-Numbers are minutes-of-run minima of the warm passes in `build/test_ref/benchmark_report.json`;
-that file keeps every individual run together with its per stage timings.
+Measured under exclusive GPU lock (`fornace-gpu-lock`) and recorded in `build/test_ref/benchmark_report.json`:
 
-| case | cold pass | warm pass | PyTorch MPS bf16 | speedup | peak RSS | peak footprint |
+| case | stage total | warm wall | PyTorch MPS bf16 | speedup | peak RSS | peak footprint |
 | --- | --- | --- | --- | --- | --- | --- |
-| 512x512, 1 tile | - | 0.25 s | - | - | 1.9 GB | - |
-| 1024x1024 -> 2048x2048 (`-u 2`) | 8.18 s | 6.72 s | 12.8 s | 1.90x | 2.70 GB | 5.31 GB |
-| 1024x1024 -> 2048x2048, second image, warm weights | 7.25 s | 6.57 s | 12.8 s | 1.95x | 2.70 GB | 5.31 GB |
-| 5056x3392 -> 5056x3392, 96 tiles (`-u 1`) | 26.27 s | 23.98 s | 46.5 s | 1.94x | 5.61 GB | 8.69 GB |
-| 5056x3392 -> 5056x3392, second image, 96 tiles | 26.81 s | 31.08 s | 56.6 s | 1.82x | 4.99 GB | 8.57 GB |
+| 512x512, 1 tile | 0.102 s | 0.114 s | ~0.70 s | ~6.1x | 1.96 GB | - |
+| 1024x1024 -> 2048x2048 (`dress.png`, `-u 2`) | 2.47 s | 2.59 s (3.10 s bench) | 12.8 s warm / 20.6 s cold | 4.94x (4.13x bench) | 2.62 GB | 4.80 GB |
+| 1024x1024 -> 2048x2048 (`flyer.png`, `-u 2`) | 2.40 s | 2.54 s | 12.8 s warm / 20.6 s cold | 5.05x | 2.62 GB | 4.80 GB |
+| 5056x3392 -> 5056x3392 (`top-label`, 96 tiles) | 10.28 s | 10.84 s (17.77 s bench) | 46.5 s | 4.29x (2.62x bench) | 5.34 GB | 7.95 GB |
+| 5056x3392 -> 5056x3392 (`top-clean`, 96 tiles) | 10.24 s | 10.69 s (18.73 s bench) | 56.6 s | 5.29x (3.02x bench) | 5.34 GB | 7.92 GB |
+| 5056x3392 -> 5056x3392 (`top-label`, 77 tiles `--tile-overlap 32`) | 8.40 s | 8.94 s | 46.5 s | 5.20x | 5.34 GB | 7.95 GB |
 
-Per stage minimum, milliseconds:
+Per stage timings, milliseconds (uncontended multi-image GPU lock run):
 
-| case | load | resize | VAE encode | DINOv2 | DiT | VAE decode | wavelet | save |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 512, warm weights | - | - | 63 | 31 | 77 | 49 | 2 | - |
-| 2048 dress | 498 | 31 | 1064 | 620 | 2652 | 1965 | 24 | 151 |
-| 2048 flyer | 469 | 26 | 972 | 605 | 2639 | 1973 | 21 | 183 |
-| 5056 label | 511 | 126 | 4241 | 2061 | 9668 | 6785 | 127 | 744 |
-| 5056 clean | 544 | 145 | 4491 | 2262 | 10075 | 7085 | 227 | 617 |
+| case | load | resize | VAE encode | DINOv2 | DiT | VAE decode | wavelet | save | stage total | wall |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 512, 1 tile | 218 | 4.5 | 18.7 | 9.9 | 44.1 | 28.6 | 0.6 | 7.2 | 101.9 | 114.1 |
+| 2048 dress (25 tiles) | 141 | 42.7 | 493.4 | 224.6 | 1018.6 | 723.9 | 9.5 | 73.0 | 2470.0 | 2594.8 |
+| 2048 flyer (25 tiles) | - | 23.1 | 463.5 | 206.0 | 1012.5 | 711.5 | 6.4 | 103.9 | 2400.0 | 2535.9 |
+| 5056 label (96 tiles) | 146 | 165.7 | 1821.3 | 836.5 | 4325.3 | 3264.8 | 35.3 | 350.4 | 10283.1 | 10836.5 |
+| 5056 clean (96 tiles) | - | 88.3 | 1796.6 | 792.1 | 4433.1 | 3186.1 | 28.3 | 328.0 | 10236.2 | 10689.5 |
+| 5056 label (77 tiles) | 147 | 144.1 | 1523.2 | 689.8 | 3462.5 | 2682.5 | 39.5 | 357.3 | 8397.6 | 8936.2 |
 
 The 512 row is the single tile profile measured earlier on this GPU with the weights already
 paged in (`src/kernel_abi.md`); its image load, resize and save account for the remaining 28 ms

@@ -170,14 +170,39 @@ static inline void convrot_store_block(thread float const (&v)[16], uint k, uint
     }
 }
 
+// 16 contiguous activation values at `p` as floats. The W8A8 pipeline keeps every non-residual
+// intermediate activation in half (half the store and re-read traffic of the f32 buffer it
+// replaced), so the row kernels read either `float` or `half` with the same body.
+template <typename TA>
+static inline void convrot_load16(device const TA * p, thread float (&v)[16]);
+
+template <>
+inline void convrot_load16<float>(device const float * p, thread float (&v)[16]) {
+    FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+        const float4 x = ((device const float4 *) p)[i];
+        FOR_UNROLL (ushort j = 0; j < 4; ++j) v[4 * i + j] = x[j];
+    }
+}
+
+template <>
+inline void convrot_load16<half>(device const half * p, thread float (&v)[16]) {
+    FOR_UNROLL (ushort i = 0; i < 4; ++i) {
+        const half4 x = ((device const half4 *) p)[i];
+        FOR_UNROLL (ushort j = 0; j < 4; ++j) v[4 * i + j] = float(x[j]);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Quantize kernels. NC = 1 for k <= 4096, NC = 2 for k in (4096, 8192] (the second chunk is the
 // 16 blocks at 4096 plus the row tail, exactly the layout the one-row kernel used).
+// TA is the activation dtype: `kernel_quantize_i8_convrot` reads f32, `..._f16in` reads the half
+// buffer the W8A8 GEMM epilogue writes.
 // ---------------------------------------------------------------------------------------------
 
+template <typename TA>
 kernel void kernel_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
-        device const float * src [[buffer(1)]],
+        device const TA * src [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
         uint tg [[threadgroup_position_in_grid]],
@@ -189,12 +214,13 @@ kernel void kernel_quantize_i8_convrot(
     if (ulong(tg) * l.rows_per_tg >= rows) return;
     const bool live = l.live && l.row < rows;
     const uint nc = k > 4096u ? 2u : 1u;
-    device const float * xr = src + l.row * k;
+    device const TA * xr = src + l.row * k;
     float v[2][16];
     FOR_UNROLL (ushort c = 0; c < 2; ++c) {
         const uint col = l.col + c * 4096u;
         if (live && c < nc && col < k) {
-            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = xr[col + j] * 0.0625f;
+            convrot_load16(xr + col, v[c]);
+            FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] *= 0.0625f;
         } else {
             FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = 0.0f;
         }
@@ -213,6 +239,14 @@ kernel void kernel_quantize_i8_convrot(
     convrot_store_block(v[0], k, l.col, inv_scale, qr);
     if (nc > 1) convrot_store_block(v[1], k, l.col + 4096u, inv_scale, qr);
 }
+
+template [[host_name("kernel_quantize_i8_convrot")]] kernel void
+kernel_quantize_i8_convrot<float>(constant KArgsConvRotQuant &, device const float *,
+                                  device int8_t *, device float *, uint, ushort);
+
+template [[host_name("kernel_quantize_i8_convrot_f16in")]] kernel void
+kernel_quantize_i8_convrot<half>(constant KArgsConvRotQuant &, device const half *,
+                                 device int8_t *, device float *, uint, ushort);
 
 // RMSNorm + mul + add + H256 + int8: y = ((x * rsqrt(mean(x^2) + eps)) * f0 + f1) * 1/16.
 kernel void kernel_rms_mul_add_quantize_i8_convrot(
@@ -419,10 +453,11 @@ kernel void kernel_layernorm_mul_f32(
 }
 
 // SwiGLU + H256 + int8: silu(x1) * x2 with x1 = row[0, k), x2 = row[k, 2k).
-// SwiGLU + H256 + int8: silu(x1) * x2 with x1 = row[0, k), x2 = row[k, 2k).
+// The W8A8 path passes the f16-in variant: the w12 GEMM writes the half activation.
+template <typename TA>
 kernel void kernel_swiglu_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
-        device const float * src_x12 [[buffer(1)]],
+        device const TA * src_x12 [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
         uint tg [[threadgroup_position_in_grid]],
@@ -436,15 +471,13 @@ kernel void kernel_swiglu_quantize_i8_convrot(
     const bool on = live && l.col < k;
     float v[16];
     if (on) {
-        device const float4 * x1 =
-            ((device const float4 *) (src_x12 + l.row * p.row_stride)) + (l.col >> 2);
-        device const float4 * x2 = x1 + (k >> 2);
-        FOR_UNROLL (ushort i = 0; i < 4; ++i) {
-            const float4 a = x1[i];
-            const float4 c = x2[i];
-            FOR_UNROLL (ushort j = 0; j < 4; ++j) {
-                v[4 * i + j] = (a[j] / (1.0f + exp(-a[j]))) * c[j] * 0.0625f;
-            }
+        device const TA * x1 = src_x12 + l.row * p.row_stride + l.col;
+        float a[16];
+        float c[16];
+        convrot_load16(x1, a);
+        convrot_load16(x1 + k, c);
+        FOR_UNROLL (ushort j = 0; j < 16; ++j) {
+            v[j] = (a[j] / (1.0f + exp(-a[j]))) * c[j] * 0.0625f;
         }
     } else {
         FOR_UNROLL (ushort j = 0; j < 16; ++j) v[j] = 0.0f;
@@ -459,6 +492,14 @@ kernel void kernel_swiglu_quantize_i8_convrot(
     if (l.grp_in_row == 0u && (tid & 15u) == 0u) dst_scale[l.row] = qscale;
     convrot_store_block(v, k, l.col, inv_scale, dst_q + l.row * k);
 }
+
+template [[host_name("kernel_swiglu_quantize_i8_convrot")]] kernel void
+kernel_swiglu_quantize_i8_convrot<float>(constant KArgsConvRotQuant &, device const float *,
+                                         device int8_t *, device float *, uint, ushort);
+
+template [[host_name("kernel_swiglu_quantize_i8_convrot_f16in")]] kernel void
+kernel_swiglu_quantize_i8_convrot<half>(constant KArgsConvRotQuant &, device const half *,
+                                        device int8_t *, device float *, uint, ushort);
 
 static inline float convrot_erf_approx(float x) {
     const float sx = sign(x);
@@ -477,9 +518,11 @@ static inline float convrot_gelu(float x, bool tanh_approx) {
     return 0.5f * x * (1.0f + convrot_erf_approx(x * 0.70710678118654752440f));
 }
 
+// tanh_approx is selected by `row_stride != 0` (a flag here, not a stride).
+template <typename TA>
 kernel void kernel_gelu_quantize_i8_convrot(
         constant KArgsConvRotQuant & p [[buffer(0)]],
-        device const float * src [[buffer(1)]],
+        device const TA * src [[buffer(1)]],
         device int8_t * dst_q [[buffer(2)]],
         device float * dst_scale [[buffer(3)]],
         uint tg [[threadgroup_position_in_grid]],
@@ -492,13 +535,15 @@ kernel void kernel_gelu_quantize_i8_convrot(
     if (ulong(tg) * l.rows_per_tg >= rows) return;
     const bool live = l.live && l.row < rows;
     const uint nc = k > 4096u ? 2u : 1u;
-    device const float * xr = src + l.row * k;
+    device const TA * xr = src + l.row * k;
     float v[2][16];
     FOR_UNROLL (ushort c = 0; c < 2; ++c) {
         const uint col = l.col + c * 4096u;
         if (live && c < nc && col < k) {
+            float x[16];
+            convrot_load16(xr + col, x);
             FOR_UNROLL (ushort j = 0; j < 16; ++j) {
-                v[c][j] = convrot_gelu(xr[col + j], tanh_approx) * 0.0625f;
+                v[c][j] = convrot_gelu(x[j], tanh_approx) * 0.0625f;
             }
         } else {
             FOR_UNROLL (ushort j = 0; j < 16; ++j) v[c][j] = 0.0f;
@@ -518,6 +563,14 @@ kernel void kernel_gelu_quantize_i8_convrot(
     convrot_store_block(v[0], k, l.col, inv_scale, qr);
     if (nc > 1) convrot_store_block(v[1], k, l.col + 4096u, inv_scale, qr);
 }
+
+template [[host_name("kernel_gelu_quantize_i8_convrot")]] kernel void
+kernel_gelu_quantize_i8_convrot<float>(constant KArgsConvRotQuant &, device const float *,
+                                       device int8_t *, device float *, uint, ushort);
+
+template [[host_name("kernel_gelu_quantize_i8_convrot_f16in")]] kernel void
+kernel_gelu_quantize_i8_convrot<half>(constant KArgsConvRotQuant &, device const half *,
+                                      device int8_t *, device float *, uint, ushort);
 
 // FP16-mode GELU: dst = gelu(src).
 kernel void kernel_gelu_f32(
@@ -595,7 +648,7 @@ static inline ConvRotTile convrot_swizzle(uint2 tile, int nN, int nM, int TM, in
     return t;
 }
 
-template <short TM, short TN, short NSG>
+template <short TM, short TN, short NSG, typename DstT>
 kernel void kernel_mul_mm_i8_convrot(
         constant KArgsGemmI8ConvRot & p [[buffer(0)]],
         device int8_t * weight [[buffer(1)]],
@@ -603,10 +656,11 @@ kernel void kernel_mul_mm_i8_convrot(
         device const float * act_scale [[buffer(3)]],
         device const float * weight_scale [[buffer(4)]],
         device const float * bias [[buffer(5)]],
-        device float * dst [[buffer(6)]],
+        device DstT * dst [[buffer(6)]],
         device const float * gate [[buffer(7)]],
         device const float * residual [[buffer(8)]],
-        uint2 tile [[threadgroup_position_in_grid]]) {
+        uint2 tile [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const int k = p.k;
     auto a = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
         activation, dextents<int32_t, 2>(k, p.rows));
@@ -629,50 +683,124 @@ kernel void kernel_mul_mm_i8_convrot(
 
     const int n0 = sw.n0;
     const int m0 = sw.m0;
-    const int tn = min(int(TN), p.n - n0);
-    const int tm = min(int(TM), p.rows - m0);
-    auto out = op.template get_destination_cooperative_tensor<
-        convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, float>();
-    auto res = op.template get_destination_cooperative_tensor<
-        convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, float>();
-    if (p.has_residual) {
-        auto rt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
-            (device float *) residual + ulong(m0) * p.n + n0,
-            dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, p.n}));
-        res.load(rt);
-    }
-    FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        const auto coord = acc.get_multidimensional_index(i);
-        const int n = min(n0 + int(coord[0]), p.n - 1);
-        const int m = min(m0 + int(coord[1]), p.rows - 1);
-        float value = (float(acc[i]) * act_scale[m]) * weight_scale[n];
-        if (p.has_bias) value += bias[n];
-        if (p.has_gate) {
-            const int gb = p.gate_stride ? (m / p.tokens_per_batch) * p.gate_stride : 0;
-            value *= gate[gb + n];
+    // The int8 tensor op hands every thread its accumulators in runs of 4 contiguous output columns
+    // of one row (verified on the M5 Max for both instantiations), so the half epilogue of a run is
+    // one float4 weight scale, one float4 bias and one float4 gate read instead of three scalar
+    // reads per element, and the scaled result leaves as one 8-byte store. Staging the same tile
+    // through threadgroup memory measured 14 to 23% slower on the DiT shapes and 19% on DINOv2;
+    // a fully unrolled run loop is slower than this plain one, which keeps the 16 runs out of the
+    // register file. The f32 destination keeps the tensor store and the per element loop: a run
+    // vectorised variant of it measured 3 to 10% slower.
+    if constexpr (sizeof(DstT) == 4) {
+        // f32 destination: the residual stream and the final layer read this buffer directly.
+        const int tn = min(int(TN), p.n - n0);
+        const int tm = min(int(TM), p.rows - m0);
+        auto out = op.template get_destination_cooperative_tensor<
+            convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, float>();
+        auto res = op.template get_destination_cooperative_tensor<
+            convrot_no_as<decltype(at)>, convrot_no_as<decltype(wt)>, float>();
+        if (p.has_residual) {
+            auto rt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                (device float *) residual + ulong(m0) * p.n + n0,
+                dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, p.n}));
+            res.load(rt);
         }
-        if (p.has_residual) value += res[i];
-        out[i] = value;
+        FOR_UNROLL (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            const auto coord = acc.get_multidimensional_index(i);
+            const int n = min(n0 + int(coord[0]), p.n - 1);
+            const int m = min(m0 + int(coord[1]), p.rows - 1);
+            float value = (float(acc[i]) * act_scale[m]) * weight_scale[n];
+            if (p.has_bias) value += bias[n];
+            if (p.has_gate) {
+                const int gb = p.gate_stride ? (m / p.tokens_per_batch) * p.gate_stride : 0;
+                value *= gate[gb + n];
+            }
+            if (p.has_residual) value += res[i];
+            out[i] = value;
+        }
+        auto dt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+            dst + ulong(m0) * p.n + n0, dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, p.n}));
+        out.store(dt);
+    } else {
+        // half destination (no residual in this pipeline): the cooperative tile store cannot retype
+        // its elements, so each run converts in place and leaves as one 8-byte store.
+        constexpr uint16_t CAP = uint16_t(TM) * uint16_t(TN) / (uint16_t(NSG) * 32u);
+        static_assert(CAP % 4 == 0, "the accumulator hand-out is a multiple of 4 per thread");
+        for (uint16_t i = 0; i < CAP; i += 4) {
+            const auto c0 = acc.get_multidimensional_index(i);
+            const auto c3 = acc.get_multidimensional_index(i + 3);
+            const int n = n0 + int(c0[0]);
+            const int m = m0 + int(c0[1]);
+            // usable only when all four slots are valid, contiguous, in bounds, and the destination
+            // row start is 4-half aligned (every pipeline shape is)
+            const bool run = acc.is_valid_element(i) && acc.is_valid_element(i + 3) &&
+                             int(c3[0]) == int(c0[0]) + 3 && int(c3[1]) == int(c0[1]) &&
+                             (int(c0[0]) & 3) == 0 && (p.n & 3) == 0 && n + 3 < p.n &&
+                             m < p.rows;
+            if (run) {
+                const float as = act_scale[m];
+                const float4 ws4 = *(device const float4 *) (weight_scale + n);
+                const int gb = p.has_gate && p.gate_stride
+                                   ? (m / p.tokens_per_batch) * p.gate_stride
+                                   : 0;
+                const float4 b4 = p.has_bias ? *(device const float4 *) (bias + n) : float4(0.0f);
+                const float4 g4 = p.has_gate ? *(device const float4 *) (gate + gb + n)
+                                             : float4(1.0f);
+                half4 v;
+                FOR_UNROLL (uint16_t j = 0; j < 4; ++j) {
+                    float value = (float(acc[i + j]) * as) * ws4[j];
+                    if (p.has_bias) value += b4[j];
+                    if (p.has_gate) value *= g4[j];
+                    v[j] = DstT(value);
+                }
+                *(device half4 *) (dst + ulong(m) * p.n + n) = v;
+            } else {
+                FOR_UNROLL (uint16_t j = 0; j < 4; ++j) {
+                    if (!acc.is_valid_element(i + j)) continue;
+                    const auto cj = acc.get_multidimensional_index(i + j);
+                    const int nj = n0 + int(cj[0]);
+                    const int mj = m0 + int(cj[1]);
+                    if (nj >= p.n || mj >= p.rows) continue;
+                    float value = (float(acc[i + j]) * act_scale[mj]) * weight_scale[nj];
+                    if (p.has_bias) value += bias[nj];
+                    if (p.has_gate) {
+                        const int gbj = p.gate_stride
+                                           ? (mj / p.tokens_per_batch) * p.gate_stride
+                                           : 0;
+                        value *= gate[gbj + nj];
+                    }
+                    dst[ulong(mj) * p.n + nj] = DstT(value);
+                }
+            }
+        }
     }
-    auto dt = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
-        dst + ulong(m0) * p.n + n0, dextents<int32_t, 2>(tn, tm), array<int32_t, 2>({1, p.n}));
-    out.store(dt);
 }
 
 template [[host_name("kernel_mul_mm_i8_convrot_64x128")]] kernel void
-kernel_mul_mm_i8_convrot<64, 128, 4>(
+kernel_mul_mm_i8_convrot<64, 128, 4, float>(
     constant KArgsGemmI8ConvRot &, device int8_t *, device int8_t *, device const float *,
     device const float *, device const float *, device float *, device const float *,
-    device const float *, uint2);
+    device const float *, uint2, ushort);
 
 // 128 rows x 128 output channels on 8 simdgroups (threadgroup 256 x 1 x 1): half the weight
-// re-reads per activation row for large row counts.
+// re-reads per activation row for large row counts. Measured slower than 64x128 on the M5 Max at
+// every DiT and DINOv2 shape (a 256-thread threadgroup occupies a whole core, so two 128-thread
+// groups no longer co-reside), so the host dispatches 64x128; kept for the A/B record.
 template [[host_name("kernel_mul_mm_i8_convrot_128x128")]] kernel void
-kernel_mul_mm_i8_convrot<128, 128, 8>(
+kernel_mul_mm_i8_convrot<128, 128, 8, float>(
     constant KArgsGemmI8ConvRot &, device int8_t *, device int8_t *, device const float *,
     device const float *, device const float *, device float *, device const float *,
-    device const float *, uint2);
+    device const float *, uint2, ushort);
+
+// Half destination: the whole W8A8 activation chain (qkv, cross-attn q/kv, SwiGLU w12, attention
+// output) is read only by one row kernel, so it is stored as half and each of those kernels reads
+// it as half. Only the residual stream is f32.
+template [[host_name("kernel_mul_mm_i8_convrot_f16out_64x128")]] kernel void
+kernel_mul_mm_i8_convrot<64, 128, 4, half>(
+    constant KArgsGemmI8ConvRot &, device int8_t *, device int8_t *, device const float *,
+    device const float *, device const float *, device half *, device const float *,
+    device const float *, uint2, ushort);
 
 // FP16 weights x F32 activations, same tiling and epilogue.
 kernel void kernel_mul_mm_f16_64x128(

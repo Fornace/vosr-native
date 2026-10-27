@@ -41,9 +41,10 @@
 //   [1] src [tiles*1025][dim]  [2] dst [tiles*1024][dim]
 //   grid (tiles*1024, 1, 1) threads (128, 1, 1)
 //
-// Row kernels (grid (rows, 1, 1), threads (256, 1, 1)); KArgsConvRotQuant has
-//   row_stride as a broadcast block for the norm tables (0 = one [k] vector) and as the
-//   tanh flag for the GELU kernels:
+// Row kernels (grid ceil(rows / convrot_rows_per_tg(k)), threads (256, 1, 1)); KArgsConvRotQuant
+//   has row_stride as a broadcast block for the norm tables (0 = one [k] vector) and as the tanh
+//   flag for the GELU kernels. The `_f16in` variants read the half activation buffers the W8A8
+//   GEMM epilogue writes:
 // kernel_layernorm_mul_quantize_i8_convrot  [1] x [2] f0 [3] q [4] scale
 // kernel_layernorm_mul_f32                  [1] x [2] f0 [3] dst
 // kernel_gelu_quantize_i8_convrot           [1] x [2] q [3] scale
@@ -53,15 +54,16 @@
 // GEMMs (see shaders/convrot_gemm.metal, grid (ceil(n/128), ceil(rows/64), 1), threads 128):
 //   kernel_mul_mm_i8_convrot_64x128  [1] weight i8 [n][k] [2] activation i8 [rows][k]
 //       [3] act_scale [4] weight_scale [5] bias [6] dst [7] gate [8] residual
+//       ..._f16out_64x128 is the same kernel with a half [1] dst (never with gate/residual)
 //   kernel_mul_mm_f16_64x128         [1] weight f16 [n][k] [2] activation f32 [rows][k]
 //       [3] bias [4] dst [5] gate [6] residual
 //
 // kernel_vosr_qkv_prep_f16        params KArgsQkvPrep
-//   [1] qkv f32 [batch*tokens][3*dim] [2] q_norm [3] k_norm [4] rope_cos [5] rope_sin
-//   [6] Q f16 [batch*heads][tokens][64] [7] K [8] V
+//   [1] qkv f32 (or half: `_f16in`) [batch*tokens][3*dim] [2] q_norm [3] k_norm [4] rope_cos
+//   [5] rope_sin [6] Q f16 [batch*heads][tokens][64] [7] K [8] V
 //   grid (tokens, ceil(heads/4), batch) threads (128, 1, 1)
 // kernel_flash_attn_nax_d64       params KArgsFlashAttn
-//   [1] Q [2] K [3] V [4] dst f32 [batch*Sq][heads*64]
+//   [1] Q [2] K [3] V [4] dst f32 (or half: `_f16out`) [batch*Sq][heads*64]
 //   grid (ceil(Sq/64), heads, batch) threads (128, 1, 1)
 // ===========================================================================
 
@@ -182,13 +184,27 @@ void dump_tap(gpu::Device& dev, const char* name, const void* data, size_t count
     fclose(f);
 }
 
+// Taps stay f32 whatever dtype the intermediate buffer has.
+void dump_tap_act(gpu::Device& dev, const char* name, const void* data, size_t count,
+                  bool half_src) {
+    if (!dev_dump_dir()) return;
+    if (!half_src) {
+        dump_tap(dev, name, data, count, 4);
+        return;
+    }
+    std::vector<float> tmp(count);
+    const _Float16* h = reinterpret_cast<const _Float16*>(data);
+    for (size_t i = 0; i < count; ++i) tmp[i] = (float)h[i];
+    dump_tap(dev, name, tmp.data(), count, 4);
+}
+
 // ---------------------------------------------------------------------------
 // kernel launchers
 // ---------------------------------------------------------------------------
 
 void gemm_i8(gpu::Device& dev, int k, int n, int rows, const void* W, const void* A,
              const void* ascl, const void* Wscl, const void* bias, void* out, const void* gate,
-             const void* residual) {
+             const void* residual, bool half_dst) {
     KArgsGemmI8ConvRot p{};
     p.k = k;
     p.n = n;
@@ -198,9 +214,12 @@ void gemm_i8(gpu::Device& dev, int k, int n, int rows, const void* W, const void
     p.has_residual = residual ? 1 : 0;
     p.gate_stride = 0;
     p.tokens_per_batch = Z_DIM;
-    dev.dispatch("kernel_mul_mm_i8_convrot_64x128", (uint32_t)((n + 127) / 128),
-                 (uint32_t)((rows + 63) / 64), 1, 128, 1, 1, &p, sizeof(p),
-                 {W, A, ascl, Wscl, bias, out, gate, residual});
+    // half_dst: the destination is a half activation buffer that only a row kernel reads back.
+    // The residual stream is always f32.
+    const char* kern = half_dst ? "kernel_mul_mm_i8_convrot_f16out_64x128"
+                                : "kernel_mul_mm_i8_convrot_64x128";
+    dev.dispatch(kern, (uint32_t)((n + 127) / 128), (uint32_t)((rows + 63) / 64), 1, 128, 1, 1,
+                 &p, sizeof(p), {W, A, ascl, Wscl, bias, out, gate, residual});
 }
 
 void gemm_f16(gpu::Device& dev, int k, int n, int rows, const void* W, const void* A,
@@ -231,14 +250,16 @@ void layernorm_f32(gpu::Device& dev, int rows, int k, float eps, const void* x, 
 }
 
 void gelu_quant(gpu::Device& dev, int rows, int k, bool tanh_approx, const void* x, void* q,
-                void* scl) {
+                void* scl, bool half_src) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
     p.row_stride = tanh_approx ? 1u : 0u; // tanh flag, not a stride
     p.eps = 0.0f;
-    dev.dispatch("kernel_gelu_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {x, q, scl});
+    dev.dispatch(half_src ? "kernel_gelu_quantize_i8_convrot_f16in"
+                          : "kernel_gelu_quantize_i8_convrot",
+                 (uint32_t)((rows + convrot_rows_per_tg(k) - 1) / convrot_rows_per_tg(k)), 1, 1,
+                 256, 1, 1, &p, sizeof(p), {x, q, scl});
 }
 
 void gelu_f32(gpu::Device& dev, int rows, int k, bool tanh_approx, const void* x, void* out) {
@@ -250,30 +271,29 @@ void gelu_f32(gpu::Device& dev, int rows, int k, bool tanh_approx, const void* x
     dev.dispatch("kernel_gelu_f32", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p), {x, out});
 }
 
-void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* q, void* scl) {
+void quantize_i8(gpu::Device& dev, int rows, int k, const void* x, void* q, void* scl,
+                 bool half_src) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
     p.row_stride = 0;
     p.eps = 0.0f;
-    dev.dispatch("kernel_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {x, q, scl});
+    dev.dispatch(half_src ? "kernel_quantize_i8_convrot_f16in" : "kernel_quantize_i8_convrot",
+                 (uint32_t)((rows + convrot_rows_per_tg(k) - 1) / convrot_rows_per_tg(k)), 1, 1,
+                 256, 1, 1, &p, sizeof(p), {x, q, scl});
 }
 
-// kernel_layernorm_mul_quantize_i8_convrot (shaders/convrot_gemm.metal) adds 16*mean^2 for
-// every inactive thread to the variance sum: its s2 loop runs outside the `active` guard, so
-// with k < 4096 (96 of 256 threads active for k = 1024) the rstd comes out far too small.
-// Until that shader fix lands the host runs the (correct) f32 LayerNorm and then the plain
-// ConvRot quantizer, which is the same arithmetic.
-void layernorm_quant_workaround(gpu::Device& dev, int rows, int k, float eps, const void* x,
-                                const void* f0, void* /*scratch_f32*/, void* q, void* scl) {
+// Fused LayerNorm + ConvRot int8 (shaders/convrot_gemm.metal).
+void layernorm_quant(gpu::Device& dev, int rows, int k, float eps, const void* x, const void* f0,
+                     void* q, void* scl) {
     KArgsConvRotQuant p{};
     p.k = k;
     p.rows = rows;
     p.row_stride = 0;
     p.eps = eps;
-    dev.dispatch("kernel_layernorm_mul_quantize_i8_convrot", (uint32_t)rows, 1, 1, 256, 1, 1, &p,
-                 sizeof(p), {x, f0, q, scl});
+    dev.dispatch("kernel_layernorm_mul_quantize_i8_convrot",
+                 (uint32_t)((rows + convrot_rows_per_tg(k) - 1) / convrot_rows_per_tg(k)), 1, 1,
+                 256, 1, 1, &p, sizeof(p), {x, f0, q, scl});
 }
 
 void crop_bicubic_norm(gpu::Device& dev, const KDinoCrop& p, const void* lq, const void* bounds,
@@ -307,16 +327,18 @@ void strip_cls(gpu::Device& dev, const KDinoPatch& p, const void* src, void* dst
 }
 
 void qkv_prep(gpu::Device& dev, const KArgsQkvPrep& p, const void* qkv, const void* qn,
-              const void* kn, const void* cos_t, const void* sin_t, void* Q, void* K, void* V) {
-    dev.dispatch("kernel_vosr_qkv_prep_f16", (uint32_t)p.tokens,
-                 (uint32_t)((p.num_heads + 3) / 4), (uint32_t)p.batch, 128, 1, 1, &p, sizeof(p),
-                 {qkv, qn, kn, cos_t, sin_t, Q, K, V});
+              const void* kn, const void* cos_t, const void* sin_t, void* Q, void* K, void* V,
+              bool half_in) {
+    dev.dispatch(half_in ? "kernel_vosr_qkv_prep_f16in" : "kernel_vosr_qkv_prep_f16",
+                 (uint32_t)p.tokens, (uint32_t)((p.num_heads + 3) / 4), (uint32_t)p.batch, 128,
+                 1, 1, &p, sizeof(p), {qkv, qn, kn, cos_t, sin_t, Q, K, V});
 }
 
 void flash_attn(gpu::Device& dev, const KArgsFlashAttn& p, const void* Q, const void* K,
-                const void* V, void* out) {
-    dev.dispatch("kernel_flash_attn_nax_d64", (uint32_t)((p.Sq + 63) / 64), (uint32_t)p.num_heads,
-                 (uint32_t)p.batch, 128, 1, 1, &p, sizeof(p), {Q, K, V, out});
+                const void* V, void* out, bool half_out) {
+    dev.dispatch(half_out ? "kernel_flash_attn_nax_d64_f16out" : "kernel_flash_attn_nax_d64",
+                 (uint32_t)((p.Sq + 63) / 64), (uint32_t)p.num_heads, (uint32_t)p.batch, 128, 1,
+                 1, &p, sizeof(p), {Q, K, V, out});
 }
 
 } // namespace
@@ -342,6 +364,11 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
     const bool dino_i8 = is_i8(weights, "dino.blocks.0.attn.qkv.weight");
     const bool ca_i8 = is_i8(weights, "dit.mlp_ca.fc1.weight");
     const bool want_q = out_z_ca_q != nullptr && out_z_ca_scale != nullptr;
+    // Non-residual activations (qkv, attention output, fc1 output) are half in the W8A8 path:
+    // each is written by one GEMM and read by one row kernel. `x` (the residual stream), the
+    // mlp_ca output z_ca and the f32 taps stay f32.
+    const size_t act_elem = dino_i8 ? 2 : 4;
+    const size_t ca_elem = ca_i8 ? 2 : 4;
 
     auto ensure = [&](gpu::Buf& b, size_t n_elems, size_t elem) -> gpu::Buf& {
         const size_t need = n_elems * elem;
@@ -368,19 +395,19 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
     gpu::Buf& b_xn = ensure(s_xn, (size_t)rp * D, 4);
     gpu::Buf& b_xq = ensure(s_xq, (size_t)rp * D, 1);
     gpu::Buf& b_xs = ensure(s_xs, (size_t)rp, 4);
-    gpu::Buf& b_qkv = ensure(s_qkv, (size_t)rp * 3 * D, 4);
+    gpu::Buf& b_qkv = ensure(s_qkv, (size_t)rp * 3 * D, act_elem);
     gpu::Buf& b_q = ensure(s_q, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
     gpu::Buf& b_k = ensure(s_k, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
     gpu::Buf& b_v = ensure(s_v, (size_t)bmax * DINO_HEADS * DINO_TOKENS * DINO_HEAD_DIM, 2);
-    gpu::Buf& b_attn = ensure(s_attn, (size_t)rp * D, 4);
+    gpu::Buf& b_attn = ensure(s_attn, (size_t)rp * D, act_elem);
     gpu::Buf& b_attnq = ensure(s_attnq, (size_t)rp * D, 1);
     gpu::Buf& b_attns = ensure(s_attns, (size_t)rp, 4);
-    gpu::Buf& b_ffn = ensure(s_ffn, (size_t)rp * DINO_FFN, 4);
+    gpu::Buf& b_ffn = ensure(s_ffn, (size_t)rp * DINO_FFN, act_elem);
     gpu::Buf& b_ffnq = ensure(s_ffnq, (size_t)rp * DINO_FFN, 1);
     gpu::Buf& b_ffns = ensure(s_ffns, (size_t)rp, 4);
     gpu::Buf& b_xc = ensure(s_xc, (size_t)rcp * D, 4);
     gpu::Buf& b_xc2 = ensure(s_xc2, (size_t)rcp * D, 4);
-    gpu::Buf& b_m1 = ensure(s_m1, (size_t)rcp * MLP_CA_HIDDEN, 4);
+    gpu::Buf& b_m1 = ensure(s_m1, (size_t)rcp * MLP_CA_HIDDEN, ca_elem);
     gpu::Buf& b_m1q = ensure(s_m1q, (size_t)rcp * MLP_CA_HIDDEN, 1);
     gpu::Buf& b_m1s = ensure(s_m1s, (size_t)rcp, 4);
     gpu::Buf& b_zca = ensure(s_zca, (size_t)rcp * DIT_DIM, 4);
@@ -391,16 +418,16 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
     float* xn = b_xn.as<float>();
     int8_t* xq = b_xq.as<int8_t>();
     float* xs = b_xs.as<float>();
-    float* qkvbuf = b_qkv.as<float>();
-    float* attn = b_attn.as<float>();
+    void* qkvbuf = b_qkv.p;
+    void* attn = b_attn.p;
     int8_t* attnq = b_attnq.as<int8_t>();
     float* attns = b_attns.as<float>();
-    float* ffn = b_ffn.as<float>();
+    void* ffn = b_ffn.p;
     int8_t* ffnq = b_ffnq.as<int8_t>();
     float* ffns = b_ffns.as<float>();
     float* xc = b_xc.as<float>();
     float* xc2 = b_xc2.as<float>();
-    float* m1 = b_m1.as<float>();
+    void* m1 = b_m1.p;
     int8_t* m1q = b_m1q.as<int8_t>();
     float* m1s = b_m1s.as<float>();
     float* zca = b_zca.as<float>();
@@ -471,10 +498,10 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
 
             // --- self attention ---
             if (dino_i8) {
-                layernorm_quant_workaround(dev, rows, D, 1e-6f, x, n1, xn, xq, xs);
+                layernorm_quant(dev, rows, D, 1e-6f, x, n1, xq, xs);
                 gemm_i8(dev, D, 3 * D, rows, weights.get(qkv_name).data, xq, xs,
                         wscale(weights, qkv_name), weights.get(base + ".attn.qkv.bias").data,
-                        qkvbuf, nullptr, nullptr);
+                        qkvbuf, nullptr, nullptr, true);
             } else {
                 layernorm_f32(dev, rows, D, 1e-6f, x, n1, xn);
                 gemm_f16(dev, D, 3 * D, rows, weights.get(qkv_name).data, xn,
@@ -495,7 +522,8 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
             qp.use_rope = 0;
             qp.eps = 1e-6f;
             qp.pad0 = 0.0f;
-            qkv_prep(dev, qp, qkvbuf, nullptr, nullptr, nullptr, nullptr, b_q.p, b_k.p, b_v.p);
+            qkv_prep(dev, qp, qkvbuf, nullptr, nullptr, nullptr, nullptr, b_q.p, b_k.p, b_v.p,
+                     dino_i8);
             KArgsFlashAttn fa{};
             fa.Sq = DINO_TOKENS;
             fa.Sk = DINO_TOKENS;
@@ -503,18 +531,20 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
             fa.batch = B;
             fa.scale = 1.0f / std::sqrt((float)DINO_HEAD_DIM);
             fa.pad0 = fa.pad1 = fa.pad2 = 0;
-            if (blk == 0) tap_dump("dino_b0_qkv.bin", qkvbuf, (size_t)rows * 3 * D, 4);
-            flash_attn(dev, fa, b_q.p, b_k.p, b_v.p, attn);
-            if (blk == 0) tap_dump("dino_b0_attn.bin", attn, (size_t)rows * D, 4);
+            if (blk == 0) {
+                dump_tap_act(dev, "dino_b0_qkv.bin", qkvbuf, (size_t)rows * 3 * D, dino_i8);
+            }
+            flash_attn(dev, fa, b_q.p, b_k.p, b_v.p, attn, dino_i8);
+            if (blk == 0) dump_tap_act(dev, "dino_b0_attn.bin", attn, (size_t)rows * D, dino_i8);
             if (dino_i8) {
-                quantize_i8(dev, rows, D, attn, attnq, attns);
+                quantize_i8(dev, rows, D, attn, attnq, attns, true);
                 if (blk == 0) {
                     tap_dump("dino_b0_attnq.bin", attnq, (size_t)rows * D, 1);
                     tap_dump("dino_b0_attns.bin", attns, (size_t)rows, 4);
                 }
                 gemm_i8(dev, D, D, rows, weights.get(proj_name).data, attnq, attns,
                         wscale(weights, proj_name), weights.get(base + ".attn.proj.bias").data,
-                        x, nullptr, x);
+                        x, nullptr, x, false);
             } else {
                 gemm_f16(dev, D, D, rows, weights.get(proj_name).data, attn,
                          weights.get(base + ".attn.proj.bias").data, x, nullptr, x);
@@ -526,14 +556,14 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
             tap_dump(blkname, x, (size_t)rows * D, 4);
             // --- mlp (exact GELU) ---
             if (dino_i8) {
-                layernorm_quant_workaround(dev, rows, D, 1e-6f, x, n2, xn, xq, xs);
+                layernorm_quant(dev, rows, D, 1e-6f, x, n2, xq, xs);
                 gemm_i8(dev, D, DINO_FFN, rows, weights.get(fc1_name).data, xq, xs,
                         wscale(weights, fc1_name), weights.get(base + ".mlp.fc1.bias").data, ffn,
-                        nullptr, nullptr);
-                gelu_quant(dev, rows, DINO_FFN, false, ffn, ffnq, ffns);
+                        nullptr, nullptr, true);
+                gelu_quant(dev, rows, DINO_FFN, false, ffn, ffnq, ffns, true);
                 gemm_i8(dev, DINO_FFN, D, rows, weights.get(fc2_name).data, ffnq, ffns,
                         wscale(weights, fc2_name), weights.get(base + ".mlp.fc2.bias").data, x,
-                        nullptr, x);
+                        nullptr, x, false);
             } else {
                 layernorm_f32(dev, rows, D, 1e-6f, x, n2, xn);
                 gemm_f16(dev, D, DINO_FFN, rows, weights.get(fc1_name).data, xn,
@@ -550,29 +580,31 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
             tap_dump(nm, x, (size_t)rows * D, 4);
         }
         // ---- 3. strip CLS, dit.layer_norm (eps 1e-5, bias folded into mlp_ca.fc1.bias) ----
+        // The W8A8 path needs the int8 activation anyway, so layer_norm and the ConvRot
+        // quantizer run as one kernel and never write the f32 normalised copy.
         strip_cls(dev, kp, x, xc);
-        layernorm_f32(dev, rows_c, Z_DIM, 1e-5f, xc, lin_w, xc2);
 
         // ---- 4. mlp_ca: 1024 -> 4608 (tanh GELU) -> 1536 ----
         const std::string fc1_name = "dit.mlp_ca.fc1.weight";
         const std::string fc2_name = "dit.mlp_ca.fc2.weight";
         if (ca_i8) {
-            quantize_i8(dev, rows_c, Z_DIM, xc2, m1q, m1s);
+            layernorm_quant(dev, rows_c, Z_DIM, 1e-5f, xc, lin_w, m1q, m1s);
             gemm_i8(dev, Z_DIM, MLP_CA_HIDDEN, rows_c, weights.get(fc1_name).data, m1q, m1s,
                     wscale(weights, fc1_name), weights.get("dit.mlp_ca.fc1.bias").data, m1, nullptr,
-                    nullptr);
-            gelu_quant(dev, rows_c, MLP_CA_HIDDEN, true, m1, m1q, m1s);
+                    nullptr, true);
+            gelu_quant(dev, rows_c, MLP_CA_HIDDEN, true, m1, m1q, m1s, true);
             gemm_i8(dev, MLP_CA_HIDDEN, DIT_DIM, rows_c, weights.get(fc2_name).data, m1q, m1s,
                     wscale(weights, fc2_name), weights.get("dit.mlp_ca.fc2.bias").data, zca,
-                    nullptr, nullptr);
+                    nullptr, nullptr, false);
         } else {
+            layernorm_f32(dev, rows_c, Z_DIM, 1e-5f, xc, lin_w, xc2);
             gemm_f16(dev, Z_DIM, MLP_CA_HIDDEN, rows_c, weights.get(fc1_name).data, xc2,
                      weights.get("dit.mlp_ca.fc1.bias").data, m1, nullptr, nullptr);
             gelu_f32(dev, rows_c, MLP_CA_HIDDEN, true, m1, m1);
             gemm_f16(dev, MLP_CA_HIDDEN, DIT_DIM, rows_c, weights.get(fc2_name).data, m1,
                      weights.get("dit.mlp_ca.fc2.bias").data, zca, nullptr, nullptr);
         }
-        if (want_q) quantize_i8(dev, rows_c, DIT_DIM, zca, zcaq, zcas);
+        if (want_q) quantize_i8(dev, rows_c, DIT_DIM, zca, zcaq, zcas, false);
         dev.commit();
 
         // ---- 5. optional debug taps (valid only after the command buffer completed) ----

@@ -1,9 +1,11 @@
 // dit_attn.metal - DiT / DINOv2 / cross-attention kernels for the VOSR pipeline.
 //
 // Layouts (all row-major, token-major unless stated otherwise):
-//   qkv            [batch * tokens, 3 * num_heads * 64]      F32, q | k | v blocks per token
+//   qkv            [batch * tokens, 3 * num_heads * 64]      F32 or F16, q | k | v blocks per token
+//                                                            (F16 in the W8A8 path, where the GEMM
+//                                                            epilogue stores half activations)
 //   out_q/k/v      [batch * num_heads, tokens, 64]           F16 (head-major, attention layout)
-//   attn dst       [batch * Sq, num_heads * 64]              F32 (token-major, for the next GEMM)
+//   attn dst       [batch * Sq, num_heads * 64]              F32 or F16 (token-major, next GEMM)
 //   x_embed dst    [batch * 1024, hidden]                    F32
 //   dino dst       [batch * 1025, 1024]                     F32 (CLS at token 0)
 //
@@ -40,11 +42,29 @@ struct KArgsFlashAttn {
 
 // ---------------------------------------------------------------------------------------------
 // QKV preparation: one simdgroup per (token, head); lane owns channels (2*lane, 2*lane + 1).
+//
+// The packed qkv (or q / kv) input is f32 in the FP16 weight path and half in the W8A8 path,
+// where the GEMM epilogue stores every non-residual activation in half. Q/K/V themselves are
+// always f16 (head-major attention layout).
 // ---------------------------------------------------------------------------------------------
 
+template <typename T>
+static inline float2 vosr_load2(device const T * p);
+
+template <>
+inline float2 vosr_load2<float>(device const float * p) {
+    return *(device const float2 *) p;
+}
+
+template <>
+inline float2 vosr_load2<half>(device const half * p) {
+    return float2(*(device const half2 *) p);
+}
+
+template <typename InT>
 kernel void kernel_vosr_qkv_prep_f16(
         constant KArgsQkvPrep & p [[buffer(0)]],
-        device const float * qkv [[buffer(1)]],
+        device const InT * qkv [[buffer(1)]],
         device const float * q_norm_w [[buffer(2)]],
         device const float * k_norm_w [[buffer(3)]],
         device const float * rope_cos [[buffer(4)]],
@@ -64,10 +84,10 @@ kernel void kernel_vosr_qkv_prep_f16(
     const int nhd = p.num_heads * hd;
     const ulong row = ulong(batch_idx) * p.tokens + token_idx;
 
-    device const float * qp = qkv + row * (3 * ulong(nhd)) + (ulong(head)) * hd + c0;
-    float2 qv = *(device const float2 *) qp;
-    float2 kv = *(device const float2 *) (qp + ulong(nhd));
-    float2 vv = *(device const float2 *) (qp + 2 * ulong(nhd));
+    device const InT * qp = qkv + row * (3 * ulong(nhd)) + (ulong(head)) * hd + c0;
+    float2 qv = vosr_load2(qp);
+    float2 kv = vosr_load2(qp + ulong(nhd));
+    float2 vv = vosr_load2(qp + 2 * ulong(nhd));
 
     if (p.use_qk_norm) {
         const float q_ss = simd_sum(dot(qv, qv));
@@ -92,10 +112,11 @@ kernel void kernel_vosr_qkv_prep_f16(
 }
 
 // Cross-attention preparation: q from the latent stream, k/v from the condition stream (no RoPE).
+template <typename InT>
 kernel void kernel_vosr_ca_qkv_prep_f16(
         constant KArgsQkvPrep & p [[buffer(0)]],
-        device const float * q_in [[buffer(1)]],
-        device const float * kv_in [[buffer(2)]],
+        device const InT * q_in [[buffer(1)]],
+        device const InT * kv_in [[buffer(2)]],
         device const float * q_norm_w [[buffer(3)]],
         device const float * k_norm_w [[buffer(4)]],
         device half * out_q [[buffer(5)]],
@@ -113,11 +134,11 @@ kernel void kernel_vosr_ca_qkv_prep_f16(
     const int nhd = p.num_heads * hd;
     const ulong row = ulong(batch_idx) * p.tokens + token_idx;
 
-    device const float * qp = q_in + row * ulong(nhd) + (ulong(head)) * hd + c0;
-    float2 qv = *(device const float2 *) qp;
-    device const float * kvp = kv_in + row * (2 * ulong(nhd)) + (ulong(head)) * hd + c0;
-    float2 kv = *(device const float2 *) kvp;
-    float2 vv = *(device const float2 *) (kvp + ulong(nhd));
+    device const InT * qp = q_in + row * ulong(nhd) + (ulong(head)) * hd + c0;
+    float2 qv = vosr_load2(qp);
+    device const InT * kvp = kv_in + row * (2 * ulong(nhd)) + (ulong(head)) * hd + c0;
+    float2 kv = vosr_load2(kvp);
+    float2 vv = vosr_load2(kvp + ulong(nhd));
 
     const float q_ss = simd_sum(dot(qv, qv));
     qv = (qv * rsqrt(q_ss / float(hd) + p.eps)) * float2(q_norm_w[c0], q_norm_w[c0 + 1]);
@@ -129,6 +150,31 @@ kernel void kernel_vosr_ca_qkv_prep_f16(
     *(device half2 *) (out_k + off) = half2(kv);
     *(device half2 *) (out_v + off) = half2(vv);
 }
+
+// FP16 weight path (f32 qkv / q / kv buffers) and W8A8 path (half buffers).
+template [[host_name("kernel_vosr_qkv_prep_f16")]] kernel void
+kernel_vosr_qkv_prep_f16<float>(constant KArgsQkvPrep &, device const float *,
+                                device const float *, device const float *, device const float *,
+                                device const float *, device half *, device half *, device half *,
+                                uint3, ushort, ushort);
+
+template [[host_name("kernel_vosr_qkv_prep_f16in")]] kernel void
+kernel_vosr_qkv_prep_f16<half>(constant KArgsQkvPrep &, device const half *,
+                               device const float *, device const float *, device const float *,
+                               device const float *, device half *, device half *, device half *,
+                               uint3, ushort, ushort);
+
+template [[host_name("kernel_vosr_ca_qkv_prep_f16")]] kernel void
+kernel_vosr_ca_qkv_prep_f16<float>(constant KArgsQkvPrep &, device const float *,
+                                   device const float *, device const float *, device const float *,
+                                   device half *, device half *, device half *, uint3, ushort,
+                                   ushort);
+
+template [[host_name("kernel_vosr_ca_qkv_prep_f16in")]] kernel void
+kernel_vosr_ca_qkv_prep_f16<half>(constant KArgsQkvPrep &, device const half *,
+                                  device const half *, device const float *, device const float *,
+                                  device half *, device half *, device half *, uint3, ushort,
+                                  ushort);
 
 // ---------------------------------------------------------------------------------------------
 // Register-resident flash attention for the Metal 4 tensor units, D = 64, 4 simdgroups of 16
@@ -190,12 +236,31 @@ static inline vec<T, 8> fa_nax_load(device const char * base, uint64_t row_strid
     return f;
 }
 
+// Same fragment without the row guard: valid for the full BK blocks of the key sweep.
+template <typename T>
+static inline vec<T, 8> fa_nax_load_full(device const char * base, uint64_t row_stride, short2 rc) {
+    vec<T, 8> f;
+    FOR_UNROLL (short i = 0; i < 2; ++i) {
+        const vec<T, 4> x = *((device const vec<T, 4> *) (base + (rc.y + 8*i)*row_stride) + rc.x/4);
+        f[4*i + 0] = x[0]; f[4*i + 1] = x[1]; f[4*i + 2] = x[2]; f[4*i + 3] = x[3];
+    }
+    return f;
+}
+
+// `dst` is f32 in the FP16 weight path and half in the W8A8 path, where the attention output is
+// read only by the ConvRot quantizer of the following projection GEMM.
+//
+// Q is pre-scaled by p.scale * M_LOG2E_F once into registers (it is loop invariant; staging it
+// through threadgroup memory re-read it on every key block and needed a barrier), and the key sweep
+// splits into full blocks, which read K and V unguarded, and at most one tail block. Both are
+// bit identical to the guarded single loop.
+template <typename DstT>
 kernel void kernel_flash_attn_nax_d64(
         constant KArgsFlashAttn & p [[buffer(0)]],
         device const half * q [[buffer(1)]],
         device const half * k [[buffer(2)]],
         device const half * v [[buffer(3)]],
-        device float * dst [[buffer(4)]],
+        device DstT * dst [[buffer(4)]],
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
@@ -211,31 +276,19 @@ kernel void kernel_flash_attn_nax_d64(
     const int iq1 = int(tgpig[0])*(NSG*FA_NAX_FRAG) + int(sgitg)*FA_NAX_FRAG;  // first query row
 
     const short2 rc = fa_nax_coord(tiisg);
+    const float s = p.scale*M_LOG2E_F;
 
-    threadgroup half sq[NSG*FA_NAX_FRAG*D];
-    threadgroup half * sq_sg = sq + sgitg*FA_NAX_FRAG*D;
-    {
-        const float s = p.scale*M_LOG2E_F;
-        device const half * q0 = q + (ulong(iq3*p.num_heads + iq2) * p.Sq + iq1) * D;
-        for (short i = tiisg; i < FA_NAX_FRAG*D/4; i += 32) {
-            const short j = i/(D/4);
-            float4 x = 0.0f;
-            if (iq1 + j < p.Sq) {
-                x = float4(*((device const half4 *) (q0 + ulong(j)*D) + i%(D/4)));
-            }
-            ((threadgroup half4 *) sq_sg)[i] = half4(x*s);
+    device const char * qb =
+        (device const char *) (q + (ulong(iq3*p.num_heads + iq2) * p.Sq + iq1) * D);
+    vec<half, 8> qf[TD];
+    FOR_UNROLL (short d = 0; d < TD; ++d) {
+        vec<half, 8> f =
+            fa_nax_load<half>(qb + d*FA_NAX_FRAG*sizeof(half), KROW, rc, p.Sq - iq1);
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            f[i] = (half) (float(f[i]) * s);
         }
+        qf[d] = f;
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
-    auto q_frag = [&](short d) {
-        vec<half, 8> f;
-        FOR_UNROLL (short i = 0; i < 2; ++i) {
-            const half4 x = *((threadgroup const half4 *) (sq_sg + (rc.y + 8*i)*D + d*FA_NAX_FRAG) + rc.x/4);
-            f[4*i + 0] = x[0]; f[4*i + 1] = x[1]; f[4*i + 2] = x[2]; f[4*i + 3] = x[3];
-        }
-        return f;
-    };
 
     device const char * kb = (device const char *) (k + (ulong(iq3*p.num_heads + iq2) * p.Sk) * D);
     device const char * vb = (device const char *) (v + (ulong(iq3*p.num_heads + iq2) * p.Sk) * D);
@@ -248,26 +301,29 @@ kernel void kernel_flash_attn_nax_d64(
     float2 m = -FLT_MAX/2;
     float2 l = 0.0f;
 
-    for (int ic = 0; ic < p.Sk; ic += BK) {
-        const int nk = min((int) BK, p.Sk - ic);
-        device const char * kbb = kb + (uint64_t) ic*KROW;
-        device const char * vbb = vb + (uint64_t) ic*KROW;
-
-        // S = Q*K^T for TK key fragments of 16
+    // S = Q*K^T, online softmax, O += P*V for one BK-wide key block; LOADER picks the guarded or the
+    // unguarded fragment read and NK is the number of live keys in the block.
+    auto block_body = [&](device const char * kbb, device const char * vbb, int nk) {
+        const bool full = nk >= (int) BK;
         fa_nax_acc sf[TK];
         FOR_UNROLL (short f = 0; f < TK; ++f) {
             sf[f] = 0.0f;
         }
         FOR_UNROLL (short d = 0; d < TD; ++d) {
-            const vec<half, 8> qd = q_frag(d);
             FOR_UNROLL (short f = 0; f < TK; f += 2) {
-                const vec<half, 8> k0 = fa_nax_load<half>(kbb + 16*f*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc, nk - 16*f);
-                const vec<half, 8> k1 = fa_nax_load<half>(kbb + 16*(f + 1)*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc, nk - 16*(f + 1));
-                fa_nax_mma<half, half, true>(sf[f], sf[f + 1], qd, k0, k1);
+                const vec<half, 8> k0 = full
+                    ? fa_nax_load_full<half>(kbb + 16*f*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc)
+                    : fa_nax_load<half>(kbb + 16*f*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc,
+                                        nk - 16*f);
+                const vec<half, 8> k1 = full
+                    ? fa_nax_load_full<half>(kbb + 16*(f + 1)*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc)
+                    : fa_nax_load<half>(kbb + 16*(f + 1)*KROW + d*FA_NAX_FRAG*sizeof(half), KROW, rc,
+                                        nk - 16*(f + 1));
+                fa_nax_mma<half, half, true>(sf[f], sf[f + 1], qf[d], k0, k1);
             }
         }
 
-        if (nk < BK) {
+        if (nk < (int) BK) {
             FOR_UNROLL (short f = 0; f < TK; ++f) {
                 FOR_UNROLL (short j = 0; j < 4; ++j) {
                     if (16*f + rc.x + j >= nk) {
@@ -317,11 +373,25 @@ kernel void kernel_flash_attn_nax_d64(
         FOR_UNROLL (short f = 0; f < TK; ++f) {
             device const char * vf = vbb + 16*f*KROW;
             FOR_UNROLL (short d = 0; d < TD; d += 2) {
-                const vec<half, 8> v0 = fa_nax_load<half>(vf + d*FA_NAX_FRAG*sizeof(half),       KROW, rc, nk - 16*f);
-                const vec<half, 8> v1 = fa_nax_load<half>(vf + (d + 1)*FA_NAX_FRAG*sizeof(half), KROW, rc, nk - 16*f);
+                const vec<half, 8> v0 = full
+                    ? fa_nax_load_full<half>(vf + d*FA_NAX_FRAG*sizeof(half), KROW, rc)
+                    : fa_nax_load<half>(vf + d*FA_NAX_FRAG*sizeof(half), KROW, rc, nk - 16*f);
+                const vec<half, 8> v1 = full
+                    ? fa_nax_load_full<half>(vf + (d + 1)*FA_NAX_FRAG*sizeof(half), KROW, rc)
+                    : fa_nax_load<half>(vf + (d + 1)*FA_NAX_FRAG*sizeof(half), KROW, rc, nk - 16*f);
                 fa_nax_mma<half, half, false>(o[d], o[d + 1], pf[f], v0, v1);
             }
         }
+    };
+
+    const int nfull = p.Sk / BK;
+    for (int ib = 0; ib < nfull; ++ib) {
+        const ulong ic = (ulong) ib * BK;
+        block_body(kb + ic*KROW, vb + ic*KROW, (int) BK);
+    }
+    if (nfull * BK < p.Sk) {
+        const ulong ic = (ulong) nfull * BK;
+        block_body(kb + ic*KROW, vb + ic*KROW, p.Sk - nfull * BK);
     }
 
     const float2 inv = select(1.0f/l, float2(0.0f), l == 0.0f);
@@ -332,13 +402,27 @@ kernel void kernel_flash_attn_nax_d64(
         if (iq1 + r >= p.Sq) {
             continue;
         }
-        device float * prow = dst + ulong(iq3*p.Sq + iq1 + r) * (p.num_heads*D) + iq2*D;
+        device DstT * prow = dst + ulong(iq3*p.Sq + iq1 + r) * (p.num_heads*D) + iq2*D;
         FOR_UNROLL (short d = 0; d < TD; ++d) {
-            *(device float4 *) (prow + d*FA_NAX_FRAG + rc.x) =
-                float4(o[d][4*i], o[d][4*i + 1], o[d][4*i + 2], o[d][4*i + 3])*inv[i];
+            const float4 x = float4(o[d][4*i], o[d][4*i + 1], o[d][4*i + 2], o[d][4*i + 3])*inv[i];
+            if constexpr (sizeof(DstT) == 4) {
+                *(device float4 *) (prow + d*FA_NAX_FRAG + rc.x) = x;
+            } else {
+                *(device half4 *) (prow + d*FA_NAX_FRAG + rc.x) = half4(x);
+            }
         }
     }
 }
+
+template [[host_name("kernel_flash_attn_nax_d64")]] kernel void
+kernel_flash_attn_nax_d64<float>(constant KArgsFlashAttn &, device const half *,
+                                 device const half *, device const half *, device float *, uint3,
+                                 ushort, ushort);
+
+template [[host_name("kernel_flash_attn_nax_d64_f16out")]] kernel void
+kernel_flash_attn_nax_d64<half>(constant KArgsFlashAttn &, device const half *,
+                                device const half *, device const half *, device half *, uint3,
+                                ushort, ushort);
 
 // ---------------------------------------------------------------------------------------------
 // DiT input patchify: gather [batch, 64, 64] tiles of lq_latent | z_latent, Conv2d(32, hidden,
