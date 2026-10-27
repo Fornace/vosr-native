@@ -1,0 +1,112 @@
+# Metal 4.1 & C++17 Optimizations (Apple M5 Max, macOS 27.2)
+
+This document consolidates the kernel, quantization, memory-layout, and host-pipeline optimizations implemented in `vosr-native`, together with their interleaved A/B measurements under `fornace-gpu-lock` and the tested variants that were rejected.
+
+---
+
+## 1. End-to-End Speedup Progression
+
+All measurements below were taken on Apple M5 Max (40 GPU cores, 18 CPU cores, 48 GiB unified memory, 546 GB/s DRAM bandwidth, macOS 27.2) using the W8A8 ConvRot checkpoint (`~/Models/vosr2-current/vosr2_w8a8_convrot.safetensors`, 1.79 GB):
+
+| Workload | PyTorch MPS (BF16) | Initial `vosr-native` (`eb2212f`) | Final `vosr-native` (`25fd70d`) | Total Speedup vs PyTorch | Peak Memory (PyTorch vs Final) |
+|---|---|---|---|---|---|
+| **512x512 (1 tile)** | ~700 ms | 214.5 ms stage / 267.6 ms wall | **98.8 ms stage / 111.1 ms wall** | **~6.3x** | ~9 GiB vs **1.96 GB RSS** |
+| **2K `dress.png` (`1024 -> 2048`, 25 tiles)** | 12.8 s warm / 20.6 s cold | 5.87 s warm / 7.28 s cold | **2.47 s stage / 2.59 s wall** | **4.94x warm / 7.95x cold** | 18.1 GiB driver vs **2.62 GB RSS** |
+| **2K `flyer.png` (`1024 -> 2048`, 25 tiles)** | 12.8 s warm / 20.6 s cold | 6.21 s warm / 6.89 s cold | **2.40 s stage / 2.54 s wall** | **5.05x warm / 8.11x cold** | 18.1 GiB driver vs **2.62 GB RSS** |
+| **4K `top-label` (`5056x3392`, 96 tiles)** | 46.5 s | 22.73 s warm | **10.28 s stage / 10.84 s wall** | **4.29x** | 18.1 GiB+ vs **5.34 GB RSS** |
+| **4K `top-clean` (`5056x3392`, 96 tiles)** | 56.6 s | 23.34 s warm | **10.24 s stage / 10.69 s wall** | **5.29x** | 18.1 GiB+ vs **5.34 GB RSS** |
+| **4K `top-label` (`5056x3392`, 77 tiles)** | 46.5 s | 24.16 s | **8.40 s stage / 8.94 s wall** | **5.20x** | 18.1 GiB+ vs **5.34 GB RSS** |
+| **4K `top-clean` (`5056x3392`, 77 tiles)** | 56.6 s | 26.08 s | **8.51 s stage / 8.97 s wall** | **6.31x** | 18.1 GiB+ vs **5.34 GB RSS** |
+
+---
+
+## 2. Offline Algebraic Pre-Folding & H256 ConvRot Quantization (`scripts/export_vosr_weights.py`)
+
+Before quantizing or packing weights, `scripts/export_vosr_weights.py` performs exact FP64 algebraic folding verified against the unfolded FP32 PyTorch modules (`build/test_ref/export_report.json`):
+
+1. **DINOv2-L/14 Layer Pruning & Folding (`rel-L2 = 6.89e-6` vs unfolded FP32)**:
+   - `args.json` specifies `layer_dinov2b_list: [17]`, so blocks `18..23`, `norm`, and `head` are dead and pruned (removing 25% of DINOv2 weights and compute).
+   - `ls1.gamma` and `ls2.gamma` are folded into `attn.proj` and `mlp.fc2` weights and biases.
+   - `norm1.bias` and `norm2.bias` are folded into `attn.qkv.bias` and `mlp.fc1.bias`.
+   - `pos_embed` (`1370 x 1024`) is bicubic-interpolated offline to `448x448` (`1025 x 1024`) with `cls_token` folded into row 0 (`dino.pos_embed_448`).
+2. **Qwen-Image 2D VAE Folding & Tap-Major Packing (`rel-L2 = 1.21e-6` encode, `5.86e-7` decode)**:
+   - `quant_conv[:16]` (mean path of the `32 -> 32` 1x1 conv) and `(z - latents_mean) / latents_std` are folded directly into `vae.encoder.conv_out` (`384 -> 16, 3x3`).
+   - `z * latents_std + latents_mean` is folded into `vae.post_quant_conv` (`16 -> 16, 1x1`).
+   - All 3x3 weights are transposed offline to tap-major `F16 [9][OC][IC]` layout so each 3x3 tap is a contiguous `[OC][IC]` matrix slice for `mpp::tensor_ops::matmul2d`.
+3. **LightningDiT 1.4B Folding (`rel-L2 = 1.25e-6`)**:
+   - `cross_attn.k_linear` and `v_linear` are concatenated into `cross_attn.kv_linear` (`[3072, 1536]`).
+   - `dit.layer_norm.bias` is folded into `dit.mlp_ca.fc1.bias`.
+   - One-step `t = 1.0` timestep embedding and all 36 blocks' `adaLN_modulation` (`SiLU + Linear -> 6*1536`) and `final_layer.adaLN_modulation` are evaluated offline in FP64 and stored as static vectors `t1_f0_msa, t1_f1_msa, t1_gate_msa, t1_f0_mlp, t1_f1_mlp, t1_gate_mlp` (`f0 = 1 + scale`, `f1 = shift`).
+4. **H256 Kronecker Hadamard ConvRot W8A8 Quantization**:
+   - All 326 linear weight matrices in DINOv2-L and LightningDiT (`K in {1024, 1536, 4096, 4608}`, all multiples of 256) are block-rotated by $H_{256} = H_4 \otimes H_4 \otimes H_4 \otimes H_4$ (scaled by $1/16$) and quantized per output channel to symmetric `int8_t` (`scale_w = max|w_rot| / 127`).
+   - Packed into a single 16 KiB page-aligned, 256 B tensor-aligned `.safetensors` file mapped zero-copy into Metal via `mmap` + `newBufferWithBytesNoCopy`.
+   - Saves **74.3% disk space** (`1.79 GB` vs `6.97 GB` FP32) and achieves **49.11 dB PSNR / 0.99819 SSIM / 0.110 CIEDE2000** vs FP32 reference on 512x512 parity.
+
+---
+
+## 3. DiT & DINOv2 Metal 4.1 Kernel Optimizations (`shaders/convrot_gemm.metal`, `shaders/dit_attn.metal`)
+
+### 3.1 L2/SLC Super-Tile Swizzle (`convrot_swizzle`, `-8.8%` on B=8 GEMMs)
+- **Root cause of the initial B=8 slowdown**: Metal dispatches `(ceil(n/TN), ceil(rows/TM))` with `x` fastest. At `B = 8` (`rows = 8192, n = 4608`), an unswizzled grid placed a single activation row-panel across all 40 GPU cores and streamed the entire 7 MB weight matrix 128 times per GEMM (dropping throughput from 90+ TOPS at `B=1` to 25 TOPS at `B=8`).
+- **Fix**: `convrot_swizzle` maps linear tile IDs onto `8 x 5` super-tiles (40 tiles = 1 GPU wave), covering 8 activation panels x 5 weight panels per wave and cutting weight re-reads from 128 to 16.
+
+### 3.2 Half-Precision Intermediate Activations (`-33%` to `-43%` on Row Kernels, `-7.4%` End-to-End DiT)
+- **Root cause**: At `B = 8`, each DiT block wrote and immediately re-read **1.2 GB of FP32 (`float`) intermediates** (`qkvbuf` 151 MB, `x12` 268 MB, `caq + cakv` 151 MB, `attn/caout` 50 MB), exceeding the 48 MB SLC cache.
+- **Fix**: Non-residual intermediates (`qkvbuf`, `caq`, `cakv`, `x12`, `attn`/`caout`, DINOv2 `ffn`, `m1`) are stored as `half` (`FP16`), while the residual stream `x` stays `float` (`FP32`).
+  - `kernel_swiglu_quantize_i8_convrot_f16in` (`[8192, 8192]`): `0.569 -> 0.322 ms` (**-43%**, 522 GB/s DRAM floor)
+  - `kernel_vosr_qkv_prep_f16in` & `kernel_vosr_ca_qkv_prep_f16in`: `0.415 -> 0.271 ms` (**-35%**)
+  - `kernel_quantize_i8_convrot_f16in`: `0.107 -> 0.072 ms` (**-33%**)
+
+### 3.3 Direct Register-Run `half4` GEMM Epilogue (`-11%` to `-19.5%` on Half-Output GEMMs)
+- **Root cause**: `mpp::tensor_ops::matmul2d` cooperative tensor `store()` requires the destination buffer dtype to match the `float` accumulator dtype. Staging the `64x128` tile through 16 KB of threadgroup memory with a barrier added 13-42% overhead over a bare GEMM.
+- **Fix**: Inspecting `get_multidimensional_index` proved that on `64x128 / 4 simdgroups`, each thread holds 16 runs of **4 contiguous output columns of one row**. Converting each 4-column run in place with `float4` scale/bias/gate loads and a direct 8-byte `half4` store eliminated the 16 KB threadgroup buffer and barrier (bit-identical, `max |diff| = 0`):
+  - `dit.qkv` (`1536 -> 4608`): `1.254 -> 1.082 ms` (**-13.7%**)
+  - `dit.w12` (`1536 -> 8192`): `2.028 -> 1.772 ms` (**-12.6%**)
+  - `dit.cakv` (`1536 -> 3072`): `0.886 -> 0.749 ms` (**-15.5%**)
+  - `dit.caq` (`1536 -> 1536`): `0.439 -> 0.390 ms` (**-11.2%**)
+  - `dino.qkv` (`1024 -> 3072`): `0.698 -> 0.562 ms` (**-19.5%**)
+  - `dino.fc1` (`1024 -> 4096`): `0.920 -> 0.749 ms` (**-18.6%**)
+  - `mlp_ca.fc1` (`1024 -> 4608`): `1.098 -> 0.909 ms` (**-17.2%**)
+
+### 3.4 Branchless H256 Butterfly & Packed Multi-Row Quantizers
+- **Branchless `convrot_h4_lanes`**: Row `d` of $H_4$ is all ones except `-1` at column `3 - d`, so `h[d] = (a + b + c + d) - 2 * x[3 - d]`. Replaced the 4-way divergent `switch (lane & 3)` and 4 shuffles per value with 3 `simd_shuffle_xor` calls and 1 FMA.
+- **Packed 16-lane-group quantizers (`ConvRotLane`)**: Packed `16 / ceil(k/256)` rows into each 256-thread group (`4` rows/TG at `k=1024`, `2` rows/TG at `k=1536`) so all 256 threads carry active data, and fused `dit.layer_norm` + ConvRot quantize at the DINOv2 tail.
+
+### 3.5 Register-Resident Pre-Scaled `Q` in FlashAttention (`kernel_flash_attn_nax_d64`, `-2.8%` to `-4.0%`)
+- Kept loop-invariant pre-scaled `Q` (`Q * scale * log2(e)`) in 16 registers per thread instead of staging and re-reading it from 16 KB of threadgroup memory on every key block, and split the key loop into `Sk / 32` unguarded full blocks (`fa_nax_load_full`) plus at most one guarded tail block (reaching 51 TF/s out of the 61 TF/s FP16 tensor ceiling).
+
+---
+
+## 4. Qwen-Image 2D VAE Kernel & Layout Optimizations (`shaders/vae_ops.metal`, `src/vae.cpp`)
+
+### 4.1 Channel-Last `F16 [PH][PW][IC]` Conv Input Plane `xp` (`-11.9%` VAE Stage Time)
+- **Root cause**: Storing `xp` in planar `[IC][PH][PW]` gave the 3x3 tensor conv's B operand a 532 KB page stride per channel step at 512x512, and forced `decoder.conv_out` (`96 -> 3`) to gather 96 page-strided scalars per tap.
+- **Fix**: Converted `xp` to channel-last `[PH][PW][IC]` (and `[4][SH][SW][IC]` for stride-2 polyphase pad) so `tb` has `dims(IC, tn) strides(1, IC)` with `transpose_right = true` (stride-1 along `IC`, matching `wt`).
+  - `conv3x3` across 14 pipeline shapes: **1.04x to 1.23x faster** (reaching 48-56 TFLOP/s).
+  - `decoder.conv_out` (`96 -> 3` at `512^2`, accumulating all 3 RGB channels in 1 pass with `gz = 1`): `1.564 -> 0.414 ms` (**3.78x faster**).
+  - `encoder.conv_in` (`3 -> 96` at `512^2`, holding 27 input taps in registers and accumulating `OCC = 4` output channels per pass with `gz = 1`): `1.881 -> 0.427 ms` (**4.40x faster**).
+
+### 4.2 Channel-Last `F16 [H][W][C]` Inter-Layer Feature Maps (`cur, nxt, tmp, skip`, `-13.8%` Further VAE Reduction at 4K)
+- **Root cause**: Keeping inter-layer feature maps in planar `F32 [C][H][W]` required an 8-kernel threadgroup-transpose family (`kernel_vae_cl_tp`) on every `xp` write and forced 1x1 convolutions (`conv_shortcut`, `to_qkv`, `proj`) to run in mixed `F16 x F32` tensor mode (~15 TF/s) with a page-strided contraction axis.
+- **Fix**: Converted `s.cur, s.nxt, s.tmp, s.skip` inside `encode_tile` / `decode_tile` to channel-last `F16 [H][W][C]` (while keeping tile boundaries `s.in` and `s.out` planar `F32` so `run_crop` and `run_tile_acc` are untouched):
+  - **1x1 convolutions (`to_qkv`, `proj`, `conv_shortcut`)**: now contract `F16 [OC][IC] x F16 [N][IC]` at full FP16 tensor rate with stride-1 `IC`, dropping from `1.33 ms` to **`0.53 ms/tile` (2.50x faster)** and writing `to_qkv` directly as `F16 [3][N][C]` into `xp` (eliminating `kernel_vae_qkv_to_f16_nc`).
+  - **`xp` writers (`RMSNorm2D+SiLU+pad`, `poly2`, `upsample2x`)**: deleted all 8 threadgroup-transpose kernels; direct coalesced `half4` reads/writes dropped writer time from `7.52 ms` to **`3.47 ms/tile` (2.16x faster, 550 GB/s)**.
+
+### 4.3 256-Thread FP16 Mid-Block Attention & Chunked Tile Normalize
+- **`kernel_vae_mid_attn` (`3.62 -> 1.93 ms/call`, 1.87x faster)**: Reads contiguous `F16 [3][N][C]` from `xp`, writes `F16` `P` tile once per key block, and launches 256 threads (8 simdgroups) per 32-query tile to halve per-thread PV accumulator registers from `ov[6][16]` (96 regs) to `ov[6][8]` (48 regs).
+- **`kernel_tile_normalize` (`32.89 -> 0.89 ms` at 4K, 37x faster)**: Changed dispatch grid from `(C, 1, 1)` (3 threadgroups for 17.15M pixels) to `(ceil(H*W/256), C, 1)`.
+
+### 4.4 Host Pipeline, Wavelet Target & 24-bpp PNG Writer (`src/pipeline.mm`, `src/vae.cpp`)
+- **Non-square untiled decode bug fix**: `decode_tile` now takes both `(lt, lw_tile)` extents instead of assuming square tiles when `--vae-tile-size 0` is used (`rel-L2 1.133 -> 4.75e-2`).
+- **GPU-resident wavelet target & `vImage` packing**: Decodes directly into the GPU target buffer and quantizes to the 8-bit grid in place (eliminating a 206 MB host round-trip at 4K), cutting `wavelet` from `75.8 ms` to `28-35 ms` at 4K (`0.5 ms` at 512x512).
+- **Fast 24-bpp PNG writer**: Hands ImageIO a 24-bpp RGB bitmap (`kCGImageAlphaNone`) via `vImageConvert_RGBA8888toRGB888` with explicit `IMAGEIO_PNG_FILTER_SUB`, cutting `save` time by 40-55% (`7.2 ms` at 512, `73 ms` at 2K, `328-350 ms` at 4K).
+
+---
+
+## 5. Measured Negative Results (Tested & Reverted)
+
+1. **`kernel_mul_mm_i8_convrot_128x128` (`TM=128, TN=128, NSG=8`)**: Measured 0.53x-0.86x the speed of `64x128` across all DiT/DINOv2 shapes (`89 -> 68 TF/s` on `qkv`). A 256-thread group occupies a full GPU core on M5 Max, preventing two 128-thread groups from co-residing and overlapping waves.
+2. **Tail-aware `convrot_swizzle` for `nM % 8 != 0` (`rows = B * 1025` in DINOv2)**: Measured 3.5% slower over 13 shapes because DINOv2 weights (3-7 MB) already fit in the 48 MB SLC cache between activation panels.
+3. **Larger FlashAttention tiles (`BK = 64/128`, `BQ = 128`)**: Measured 4.4% slower due to register pressure from larger score/probability fragments.
+4. **3x3 Tensor Conv `128x64` vs `96x64` and Grid Swizzling**: `96x64` beats `128x64` on every VAE shape (including `OC = 384` where both divide evenly), and spatial/channel grid swizzling on `conv2d_tensor_3x3` measured neutral (0.97-1.00x) because the kernel is tensor-pipe bound, not input-cache bound.
+5. **`vImage` + `vDSP` for `u8 <-> f32` image load**: Measured 2.8x slower than the single-pass vectorized loop (`12.9 vs 4.6 ms` at 4K) due to multiple streaming passes.
