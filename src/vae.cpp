@@ -97,6 +97,7 @@
 // ===========================================================================
 
 #include "vosr_model.h"
+#include "vosr_fail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -208,8 +209,7 @@ CachedConv& get_conv(const SafetensorsFile& weights, const std::string& name) {
 
     const TensorView& wt = weights.get(name + ".weight");
     if (wt.dtype != "F16") {
-        fprintf(stderr, "vae: '%s.weight' must be F16 (got %s)\n", name.c_str(), wt.dtype.c_str());
-        abort();
+        vosr::fail("vae: '%s.weight' must be F16 (got %s)\n", name.c_str(), wt.dtype.c_str());
     }
     CachedConv c;
     if (wt.shape.size() == 2) {
@@ -221,18 +221,16 @@ CachedConv& get_conv(const SafetensorsFile& weights, const std::string& name) {
     } else if (wt.shape.size() == 3) {
         // packed 3x3 conv: [KH*KW][OC][IC]
         if (wt.shape[0] != 9) {
-            fprintf(stderr, "vae: '%s.weight' has %lld taps, expected 9\n", name.c_str(),
+            vosr::fail("vae: '%s.weight' has %lld taps, expected 9\n", name.c_str(),
                     (long long)wt.shape[0]);
-            abort();
         }
         c.KH = 3;
         c.KW = 3;
         c.OC = (int)wt.shape[1];
         c.IC = (int)wt.shape[2];
     } else {
-        fprintf(stderr, "vae: unexpected weight rank %zu for '%s.weight'\n", wt.shape.size(),
+        vosr::fail("vae: unexpected weight rank %zu for '%s.weight'\n", wt.shape.size(),
                 name.c_str());
-        abort();
     }
     c.name = name;
     c.bias = weights.has(name + ".bias") ? weights.get(name + ".bias").data : nullptr;
@@ -299,8 +297,7 @@ const KVaeNames& vae_names() {
 void run_rmsnorm_pad(gpu::Device& dev, int C, int H, int W, const void* gamma, bool silu,
                      int pt, int pl, int pb, int pr, const void* src, void* dst_pad_f16) {
     if (C != 96 && C != 192 && C != 384) {
-        fprintf(stderr, "vae: no channel-last norm+pad kernel for C = %d\n", C);
-        abort();
+        vosr::fail("vae: no channel-last norm+pad kernel for C = %d\n", C);
     }
     KArgsVaeNormPad p{};
     p.C = C;
@@ -321,8 +318,7 @@ void run_rmsnorm_pad(gpu::Device& dev, int C, int H, int W, const void* gamma, b
 void run_attn_norm(gpu::Device& dev, int C, int H, int W, const void* gamma, const void* src,
                    void* dst) {
     if (C != 384) {
-        fprintf(stderr, "vae: no channel-last attention norm kernel for C = %d\n", C);
-        abort();
+        vosr::fail("vae: no channel-last attention norm kernel for C = %d\n", C);
     }
     KArgsVaeNormPad p{};
     p.C = C;
@@ -371,8 +367,7 @@ void run_pad_f16_cl(gpu::Device& dev, int C, int H, int W, int pt, int pl, int p
 // other and share their source cache lines.
 void run_pad_poly2_f16(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_poly_f16) {
     if (C != 96 && C != 192 && C != 384) {
-        fprintf(stderr, "vae: no channel-last polyphase pad kernel for C = %d\n", C);
-        abort();
+        vosr::fail("vae: no channel-last polyphase pad kernel for C = %d\n", C);
     }
     KArgsVaeNormPad p{};
     p.C = C;
@@ -387,8 +382,7 @@ void run_pad_poly2_f16(gpu::Device& dev, int C, int H, int W, const void* src, v
 
 void run_upsample2x(gpu::Device& dev, int C, int H, int W, const void* src, void* dst_pad_f16) {
     if (C != 192 && C != 384) {
-        fprintf(stderr, "vae: no channel-last upsample kernel for C = %d\n", C);
-        abort();
+        vosr::fail("vae: no channel-last upsample kernel for C = %d\n", C);
     }
     KArgsVaeNormPad p{};
     p.C = C;
@@ -433,8 +427,7 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
             TM = 16;
             kname = vae_names().conv3_planar16.c_str();
             if (dst_cl) {
-                fprintf(stderr, "vae: conv_out to a channel-last plane is not implemented\n");
-                abort();
+                vosr::fail("vae: conv_out to a channel-last plane is not implemented\n");
             }
         } else if (c.IC == 16 && use_96x64(c.OC)) {
             TM = 96;
@@ -443,8 +436,7 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
             TM = 96;
             kname = vae_names().conv3[0].c_str();
         } else if (!dst_cl) {
-            fprintf(stderr, "vae: planar 3x3 tensor conv for OC = %d is not instantiated\n", c.OC);
-            abort();
+            vosr::fail("vae: planar 3x3 tensor conv for OC = %d is not instantiated\n", c.OC);
         }
         const int tpr = (p.OW + TN - 1) / TN;
         const uint32_t gx = (uint32_t)(tpr * p.OH);
@@ -458,13 +450,11 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
     const bool ic3_all_oc = (c.IC == 3 && c.OC <= 128);
     const bool oc3_all_ic = (c.OC == 3 && (c.IC & 31) == 0);
     if (!ic3_all_oc && !oc3_all_ic) {
-        fprintf(stderr, "vae: no 3x3 kernel for IC = %d OC = %d\n", c.IC, c.OC);
-        abort();
+        vosr::fail("vae: no 3x3 kernel for IC = %d OC = %d\n", c.IC, c.OC);
     }
     if (ic3_all_oc != (dst_cl != 0) || (oc3_all_ic && dst_cl)) {
-        fprintf(stderr, "vae: 3x3 IC = %d OC = %d does not match its destination layout\n", c.IC,
+        vosr::fail("vae: 3x3 IC = %d OC = %d does not match its destination layout\n", c.IC,
                 c.OC);
-        abort();
     }
     dev.dispatch((dst_cl ? vae_names().small_oc_cl : vae_names().small_oc).c_str(),
                  (uint32_t)((p.OW + 255) / 256), (uint32_t)p.OH, 1u, 256, 1, 1, &p, sizeof(p),
@@ -476,8 +466,7 @@ void run_conv3(gpu::Device& dev, CachedConv& c, int IH, int IW, int stride, int 
 void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x, const void* residual,
                void* out) {
     if (!c.tensor1()) {
-        fprintf(stderr, "vae: 1x1 conv with OC = %d is not a tensor-op shape\n", c.OC);
-        abort();
+        vosr::fail("vae: 1x1 conv with OC = %d is not a tensor-op shape\n", c.OC);
     }
     KArgsVaeConv2d p{};
     p.IC = c.IC;
@@ -505,8 +494,7 @@ void run_conv1(gpu::Device& dev, CachedConv& c, int H, int W, const void* x, con
 void run_conv1_qkv(gpu::Device& dev, CachedConv& c, int H, int W, const void* x, void* out_f16) {
     const int C = c.IC;
     if (c.OC != 3 * C) {
-        fprintf(stderr, "vae: to_qkv is %d -> %d, expected 3C -> C\n", c.IC, c.OC);
-        abort();
+        vosr::fail("vae: to_qkv is %d -> %d, expected 3C -> C\n", c.IC, c.OC);
     }
     KArgsVaeConv2d p{};
     p.IC = C;
@@ -843,17 +831,15 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           float* out_latent, int lh, int lw,
                           int vae_tile_size, int vae_tile_overlap) {
     if (H <= 0 || W <= 0) {
-        fprintf(stderr, "vae encode: invalid image %dx%d\n", W, H);
-        abort();
+        vosr::fail("vae encode: invalid image %dx%d\n", W, H);
     }
     const int Hp = ((H + AE_FACTOR - 1) / AE_FACTOR) * AE_FACTOR;
     const int Wp = ((W + AE_FACTOR - 1) / AE_FACTOR) * AE_FACTOR;
     const int lh_p = Hp / AE_FACTOR;
     const int lw_p = Wp / AE_FACTOR;
     if (lh_p != lh || lw_p != lw) {
-        fprintf(stderr, "vae encode: latent dims mismatch: image %dx%d -> %dx%d, caller said %dx%d\n",
+        vosr::fail("vae encode: latent dims mismatch: image %dx%d -> %dx%d, caller said %dx%d\n",
                 W, H, lh_p, lw_p, lw, lh);
-        abort();
     }
 
     std::vector<float> padded;
@@ -938,9 +924,8 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     const int out_h = lh * AE_FACTOR;
     const int out_w = lw * AE_FACTOR;
     if (H != out_h || W != out_w) {
-        fprintf(stderr, "vae decode: canvas mismatch: latent %dx%d -> %dx%d, caller said %dx%d\n",
+        vosr::fail("vae decode: canvas mismatch: latent %dx%d -> %dx%d, caller said %dx%d\n",
                 lw, lh, out_w, out_h, W, H);
-        abort();
     }
 
     int lt = 0, ov = 0;
@@ -970,8 +955,7 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     gpu::Buf& pix = dev.scratch("vae.dec.pix", sizeof(float) * 3 * (size_t)out_h * out_w);
     gpu::Buf& src_g = dev.scratch("vae.dec.src", sizeof(float) * (size_t)16 * lh * lw);
     if (!acc.ok() || !wacc.ok() || !gw.ok() || !pix.ok() || !src_g.ok()) {
-        fprintf(stderr, "vae decode: blend buffers allocation failed\n");
-        abort();
+        vosr::fail("vae decode: blend buffers allocation failed\n");
     }
     memset(acc.p, 0, sizeof(float) * 3 * (size_t)out_h * out_w);
     memset(wacc.p, 0, sizeof(float) * (size_t)out_h * out_w);

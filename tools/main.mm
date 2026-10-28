@@ -9,11 +9,13 @@
 
 #import <Foundation/Foundation.h>
 
+#include "vosr_fail.h"
 #include "vosr_model.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -152,7 +154,17 @@ int main(int argc, char** argv) {
         }
 
         vosr::VosrTimings tm;
-        const int rc = vosr::run_vosr(opt, &tm);
+        // Fatal stage failures print their diagnostic (src/vosr_fail.h) and unwind here: the tool
+        // exits nonzero instead of aborting, and an in-process caller gets the same text as a status.
+        int rc = 0;
+        try {
+            rc = vosr::run_vosr(opt, &tm);
+        } catch (const vosr::Error&) {
+            return 1;
+        } catch (const std::exception& error) {
+            fprintf(stderr, "vosr-native: %s\n", error.what());
+            return 1;
+        }
         if (rc != 0) return rc;
 
         printf("timings (ms): load %.1f resize %.1f vae_encode %.1f dinov2 %.1f dit %.1f "

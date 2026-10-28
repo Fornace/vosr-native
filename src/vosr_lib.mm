@@ -5,9 +5,13 @@
 // run_image_core in src/pipeline.mm, the same code the command line tool runs.
 #include "vosr_lib.h"
 
+#import <Foundation/Foundation.h>
+
+#include "vosr_fail.h"
 #include "vosr_model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -31,211 +35,41 @@ void set_err(char* err, size_t err_len, const char* fmt, ...) {
     va_end(ap);
 }
 
-// ---------------------------------------------------------------------------
-// generation.json reader: a small JSON value tree, enough to bind the recipe fields by name
-// instead of scanning text. Missing or mistyped fields are errors at the call below.
-// ---------------------------------------------------------------------------
-
-struct Json {
-    enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
-    bool boolean = false;
-    double number = 0.0;
-    std::string text;
-    std::vector<Json> items;
-    std::vector<std::pair<std::string, Json>> fields;
-
-    const Json* field(const char* name) const {
-        for (const auto& f : fields) {
-            if (f.first == name) return &f.second;
-        }
-        return nullptr;
-    }
-};
-
-struct JsonParser {
-    const char* p;
-    const char* end;
-    std::string error;
-
-    void ws() {
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
-    }
-    bool fail(const char* why) {
-        if (error.empty()) error = why;
+// generation.json through Foundation, which this producer already links: the recipe is the
+// installed model's own declaration, read as typed members. No defaults and no guessed values:
+// a missing or mistyped member rejects the recipe.
+bool integer_member(NSDictionary* object, NSString* key, NSString* what, int64_t lo, int64_t hi,
+                    int32_t* out, char* err, size_t err_len) {
+    id value = object[key];
+    if (![value isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
+        set_err(err, err_len, "generation.json %s has no integer %s", what.UTF8String,
+                key.UTF8String);
         return false;
     }
-    bool parse_string(std::string& out) {
-        ws();
-        if (p >= end || *p != '"') return fail("expected a string");
-        ++p;
-        while (p < end && *p != '"') {
-            if (*p == '\\' && p + 1 < end) {
-                ++p;
-                switch (*p) {
-                case 'n': out.push_back('\n'); break;
-                case 't': out.push_back('\t'); break;
-                case 'r': out.push_back('\r'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'u': {
-                    // Recipe fields are ASCII; keep non-ASCII escapes as they are.
-                    if (p + 4 >= end) return fail("truncated \\u escape");
-                    out.append("\\u");
-                    out.append(p + 1, 4);
-                    p += 4;
-                    break;
-                }
-                default: out.push_back(*p); break;
-                }
-                ++p;
-                continue;
-            }
-            out.push_back(*p++);
-        }
-        if (p >= end) return fail("unterminated string");
-        ++p;
-        return true;
-    }
-    bool parse_number(double& out) {
-        ws();
-        const char* start = p;
-        char* next = nullptr;
-        out = strtod(start, &next);
-        if (next == start) return fail("expected a number");
-        p = next;
-        return true;
-    }
-    bool parse_value(Json& v) {
-        ws();
-        if (p >= end) return fail("unexpected end of input");
-        switch (*p) {
-        case '{': {
-            v.kind = Json::Object;
-            ++p;
-            ws();
-            if (p < end && *p == '}') { ++p; return true; }
-            while (p < end) {
-                std::string key;
-                if (!parse_string(key)) return false;
-                ws();
-                if (p >= end || *p != ':') return fail("expected ':'");
-                ++p;
-                Json child;
-                if (!parse_value(child)) return false;
-                v.fields.emplace_back(std::move(key), std::move(child));
-                ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == '}') { ++p; return true; }
-                return fail("expected ',' or '}'");
-            }
-            return fail("unterminated object");
-        }
-        case '[': {
-            v.kind = Json::Array;
-            ++p;
-            ws();
-            if (p < end && *p == ']') { ++p; return true; }
-            while (p < end) {
-                Json child;
-                if (!parse_value(child)) return false;
-                v.items.push_back(std::move(child));
-                ws();
-                if (p < end && *p == ',') { ++p; continue; }
-                if (p < end && *p == ']') { ++p; return true; }
-                return fail("expected ',' or ']'");
-            }
-            return fail("unterminated array");
-        }
-        case '"':
-            v.kind = Json::String;
-            return parse_string(v.text);
-        case 't':
-            if (end - p < 4 || strncmp(p, "true", 4) != 0) return fail("invalid literal");
-            p += 4;
-            v.kind = Json::Bool;
-            v.boolean = true;
-            return true;
-        case 'f':
-            if (end - p < 5 || strncmp(p, "false", 5) != 0) return fail("invalid literal");
-            p += 5;
-            v.kind = Json::Bool;
-            return true;
-        case 'n':
-            if (end - p < 4 || strncmp(p, "null", 4) != 0) return fail("invalid literal");
-            p += 4;
-            v.kind = Json::Null;
-            return true;
-        default:
-            v.kind = Json::Number;
-            return parse_number(v.number);
-        }
-    }
-};
-
-bool read_file(const char* path, std::string& out) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return false;
-    char buf[65536];
-    size_t n = 0;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    const bool ok = ferror(f) == 0;
-    fclose(f);
-    return ok;
-}
-
-const Json* object_field(const Json& root, const char* a, const char* b, const char* what,
-                         char* err, size_t err_len) {
-    const Json* node = &root;
-    for (const char* name : {a, b}) {
-        if (!name) continue;
-        const Json* next = node->field(name);
-        if (!next || next->kind != Json::Object) {
-            set_err(err, err_len, "generation.json has no %s object (%s)", what, name);
-            return nullptr;
-        }
-        node = next;
-    }
-    return node;
-}
-
-bool int_field(const Json* node, const char* name, const char* what, int64_t lo, int64_t hi,
-               int32_t* out, char* err, size_t err_len) {
-    const Json* v = node->field(name);
-    if (!v || v->kind != Json::Number) {
-        set_err(err, err_len, "generation.json %s has no numeric %s", what, name);
+    const double number = [value doubleValue];
+    if (!isfinite(number) || number != floor(number) || number < (double)lo || number > (double)hi) {
+        set_err(err, err_len, "generation.json %s.%s = %s is not an integer in %lld..%lld",
+                what.UTF8String, key.UTF8String, [[value description] UTF8String], (long long)lo,
+                (long long)hi);
         return false;
     }
-    const double n = v->number;
-    if (n != (double)(int64_t)n || (int64_t)n < lo || (int64_t)n > hi) {
-        set_err(err, err_len, "generation.json %s.%s = %g is outside %lld..%lld", what, name, n,
-                (long long)lo, (long long)hi);
-        return false;
-    }
-    *out = (int32_t)(int64_t)n;
+    *out = (int32_t)(int64_t)number;
     return true;
+}
+
+NSDictionary* object_member(NSDictionary* root, NSString* key, char* err, size_t err_len) {
+    id value = root[key];
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        set_err(err, err_len, "generation.json has no %s object", key.UTF8String);
+        return nil;
+    }
+    return (NSDictionary*)value;
 }
 
 } // namespace
 
-extern "C" {
 
-int vosr_settings_default(vosr_settings* out, char* err, size_t err_len) {
-    if (!out) {
-        set_err(err, err_len, "vosr_settings_default needs an output struct");
-        return VOSR_BAD_ARGUMENT;
-    }
-    const vosr::VosrConfig d;
-    out->upscale = d.upscale;
-    out->tile_size = d.tile_size;
-    out->tile_overlap = d.tile_overlap;
-    out->vae_tile_size = d.vae_tile_size;
-    out->vae_tile_overlap = d.vae_tile_overlap;
-    out->batch_tiles = d.batch_tiles;
-    out->infer_steps = d.infer_steps;
-    out->seed = d.seed;
-    out->wavelet_fix = d.wavelet_fix ? 1 : 0;
-    return VOSR_OK;
-}
+extern "C" {
 
 int vosr_settings_from_generation_json(const char* path, vosr_settings* out, char* err,
                                        size_t err_len) {
@@ -243,70 +77,76 @@ int vosr_settings_from_generation_json(const char* path, vosr_settings* out, cha
         set_err(err, err_len, "vosr_settings_from_generation_json needs a path and an output");
         return VOSR_BAD_ARGUMENT;
     }
-    std::string text;
-    if (!read_file(path, text)) {
-        set_err(err, err_len, "cannot read '%s'", path);
-        return VOSR_ERROR;
-    }
-    JsonParser parser{text.data(), text.data() + text.size(), {}};
-    Json root;
-    if (!parser.parse_value(root) || root.kind != Json::Object) {
-        set_err(err, err_len, "'%s' is not a JSON object: %s", path,
-                parser.error.empty() ? "invalid JSON" : parser.error.c_str());
-        return VOSR_ERROR;
-    }
-    const Json* tiling = object_field(root, "tiling", nullptr, "tiling", err, err_len);
-    if (!tiling) return VOSR_ERROR;
-    const Json* sampling = object_field(root, "sampling", nullptr, "sampling", err, err_len);
-    if (!sampling) return VOSR_ERROR;
-    const Json* post = object_field(root, "postprocess", nullptr, "postprocess", err, err_len);
-    if (!post) return VOSR_ERROR;
-
-    vosr_settings s{};
-    if (vosr_settings_default(&s, err, err_len) != VOSR_OK) return VOSR_ERROR;
-    s.upscale = 1; // not a recipe field: the caller picks the working scale
-    if (!int_field(tiling, "tile_size", "tiling", 1, 8192, &s.tile_size, err, err_len) ||
-        !int_field(tiling, "tile_overlap", "tiling", 0, 8191, &s.tile_overlap, err, err_len) ||
-        !int_field(tiling, "vae_tile_size", "tiling", 0, 16384, &s.vae_tile_size, err, err_len) ||
-        !int_field(tiling, "vae_tile_overlap", "tiling", 0, 16383, &s.vae_tile_overlap, err,
-                   err_len) ||
-        !int_field(tiling, "batch_tiles", "tiling", 1, 64, &s.batch_tiles, err, err_len) ||
-        !int_field(sampling, "infer_steps", "sampling", 1, 64, &s.infer_steps, err, err_len)) {
-        return VOSR_ERROR;
-    }
-    {
-        const Json* seed = sampling->field("seed");
-        if (!seed || seed->kind != Json::Number || seed->number != (double)(uint32_t)seed->number) {
-            set_err(err, err_len, "generation.json sampling has no unsigned integer seed");
+    @autoreleasepool {
+        NSData* bytes = [NSData dataWithContentsOfFile:@(path)];
+        if (!bytes) {
+            set_err(err, err_len, "cannot read '%s'", path);
             return VOSR_ERROR;
         }
-        s.seed = (uint32_t)seed->number;
-    }
-    {
-        const Json* colour = post->field("color_fix");
-        if (!colour || colour->kind != Json::String) {
+        NSError* parse_error = nil;
+        id root = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:&parse_error];
+        if (![root isKindOfClass:[NSDictionary class]]) {
+            set_err(err, err_len, "'%s' is not a JSON object: %s", path,
+                    parse_error ? parse_error.localizedDescription.UTF8String : "invalid JSON");
+            return VOSR_ERROR;
+        }
+        NSDictionary* document = (NSDictionary*)root;
+        NSDictionary* tiling = object_member(document, @"tiling", err, err_len);
+        NSDictionary* sampling = object_member(document, @"sampling", err, err_len);
+        NSDictionary* post = object_member(document, @"postprocess", err, err_len);
+        if (!tiling || !sampling || !post) return VOSR_ERROR;
+
+        vosr_settings settings{};
+        // The recipe declares tiling and sampling; upscale is the caller's working scale.
+        settings.upscale = 1;
+        if (!integer_member(tiling, @"tile_size", @"tiling", 1, INT32_MAX, &settings.tile_size,
+                            err, err_len) ||
+            !integer_member(tiling, @"tile_overlap", @"tiling", 0, INT32_MAX,
+                            &settings.tile_overlap, err, err_len) ||
+            !integer_member(tiling, @"vae_tile_size", @"tiling", 0, INT32_MAX,
+                            &settings.vae_tile_size, err, err_len) ||
+            !integer_member(tiling, @"vae_tile_overlap", @"tiling", 0, INT32_MAX,
+                            &settings.vae_tile_overlap, err, err_len) ||
+            !integer_member(tiling, @"batch_tiles", @"tiling", 1, INT32_MAX, &settings.batch_tiles,
+                            err, err_len) ||
+            !integer_member(sampling, @"infer_steps", @"sampling", 1, INT32_MAX,
+                            &settings.infer_steps, err, err_len)) {
+            return VOSR_ERROR;
+        }
+        // The DiT kernels implement the 64 latent px training tile (512 px at factor 8); another
+        // tile would silently change the model's geometry.
+        if (settings.tile_size != 512) {
+            set_err(err, err_len,
+                    "generation.json tile_size %d is not usable: the DiT kernels implement the "
+                    "512 px tile",
+                    settings.tile_size);
+            return VOSR_ERROR;
+        }
+        id seed = sampling[@"seed"];
+        if (![seed isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)seed) == CFBooleanGetTypeID() ||
+            [seed doubleValue] != floor([seed doubleValue]) || [seed doubleValue] < 0 ||
+            [seed doubleValue] > (double)UINT32_MAX) {
+            set_err(err, err_len, "generation.json sampling has no seed in 0..%u", UINT32_MAX);
+            return VOSR_ERROR;
+        }
+        settings.seed = (uint32_t)[seed doubleValue];
+        id colour = post[@"color_fix"];
+        if (![colour isKindOfClass:[NSString class]]) {
             set_err(err, err_len, "generation.json postprocess has no string color_fix");
             return VOSR_ERROR;
         }
-        const std::string& mode = colour->text;
-        if (mode.rfind("wavelet", 0) == 0) {
-            s.wavelet_fix = 1;
-        } else if (mode == "none" || mode == "nofix") {
-            s.wavelet_fix = 0;
+        if ([colour hasPrefix:@"wavelet"]) {
+            settings.wavelet_fix = 1;
+        } else if ([colour isEqualToString:@"none"] || [colour isEqualToString:@"nofix"]) {
+            settings.wavelet_fix = 0;
         } else {
-            set_err(err, err_len, "unsupported generation.json color_fix '%s'", mode.c_str());
+            set_err(err, err_len, "unsupported generation.json color_fix '%s'",
+                    [colour UTF8String]);
             return VOSR_ERROR;
         }
+        *out = settings;
+        return VOSR_OK;
     }
-    if (s.tile_size != 512) {
-        set_err(err, err_len,
-                "generation.json tile_size %d is not usable: the DiT kernels implement the 512 px "
-                "tile",
-                s.tile_size);
-        return VOSR_ERROR;
-    }
-    *out = s;
-    return VOSR_OK;
 }
 
 int vosr_session_open(const char* weights_path, const char* metallib_path,
@@ -322,8 +162,14 @@ int vosr_session_open(const char* weights_path, const char* metallib_path,
         delete s;
         return VOSR_ERROR;
     }
-    if (!s->weights.load(weights_path, s->dev)) {
-        set_err(err, err_len, "cannot load weights '%s'", weights_path);
+    try {
+        if (!s->weights.load(weights_path, s->dev)) {
+            set_err(err, err_len, "cannot load weights '%s'", weights_path);
+            delete s;
+            return VOSR_ERROR;
+        }
+    } catch (const vosr::Error& failure) {
+        set_err(err, err_len, "%s", failure.message.c_str());
         delete s;
         return VOSR_ERROR;
     }
@@ -361,20 +207,42 @@ int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, 
                 (long long)needed_stride);
         return VOSR_BAD_ARGUMENT;
     }
-    vosr_settings s{};
-    if (settings) {
-        s = *settings;
-    } else if (vosr_settings_default(&s, err, err_len) != VOSR_OK) {
-        return VOSR_ERROR;
-    }
-    if (s.upscale < 1 || s.upscale > 8) {
-        set_err(err, err_len, "upscale %d is outside 1..8", s.upscale);
+    if (!settings) {
+        set_err(err, err_len,
+                "settings are required: load them with vosr_settings_from_generation_json");
         return VOSR_BAD_ARGUMENT;
     }
-    if (s.infer_steps < 1 || s.batch_tiles < 1 || s.tile_overlap < 0 || s.vae_tile_overlap < 0 ||
-        s.vae_tile_size < 0) {
-        set_err(err, err_len, "invalid settings (steps %d, batch %d, overlaps %d/%d, vae tile %d)",
-                s.infer_steps, s.batch_tiles, s.tile_overlap, s.vae_tile_overlap, s.vae_tile_size);
+    const vosr_settings s = *settings;
+    // Constraints the kernel and the requested canvas actually impose.
+    if (s.tile_size != 512) {
+        set_err(err, err_len, "tile_size %d is not usable: the DiT kernels implement the 512 px tile",
+                s.tile_size);
+        return VOSR_BAD_ARGUMENT;
+    }
+    if (s.tile_overlap < 0) {
+        set_err(err, err_len, "tile_overlap %d must be nonnegative", s.tile_overlap);
+        return VOSR_BAD_ARGUMENT;
+    }
+    if (s.vae_tile_size < 0 || s.vae_tile_overlap < 0) {
+        set_err(err, err_len, "vae tiling must be nonnegative (0 = untiled), got tile %d overlap %d",
+                s.vae_tile_size, s.vae_tile_overlap);
+        return VOSR_BAD_ARGUMENT;
+    }
+    if (s.infer_steps < 1 || s.batch_tiles < 1) {
+        set_err(err, err_len, "infer_steps %d and batch_tiles %d must be positive", s.infer_steps,
+                s.batch_tiles);
+        return VOSR_BAD_ARGUMENT;
+    }
+    if (s.upscale < 1) {
+        set_err(err, err_len, "upscale %d must be positive", s.upscale);
+        return VOSR_BAD_ARGUMENT;
+    }
+    const int64_t canvas_w = (int64_t)width * s.upscale;
+    const int64_t canvas_h = (int64_t)height * s.upscale;
+    if (canvas_w > INT32_MAX || canvas_h > INT32_MAX ||
+        canvas_w * canvas_h > (int64_t)PTRDIFF_MAX / 3) {
+        set_err(err, err_len, "restored canvas %lldx%lld does not fit the output buffer",
+                (long long)canvas_w, (long long)canvas_h);
         return VOSR_BAD_ARGUMENT;
     }
 
@@ -403,11 +271,16 @@ int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, 
     std::vector<uint8_t> out;
     int32_t w = 0, h = 0;
     vosr::VosrTimings t;
-    const int rc = vosr::run_image_core(session->dev, session->weights, src01.data(), width, height,
-                                        cfg, std::string(), started, &out, &w, &h, &t);
+    int rc = 0;
+    try {
+        rc = vosr::run_image_core(session->dev, session->weights, src01.data(), width, height, cfg,
+                                  std::string(), started, &out, &w, &h, &t);
+    } catch (const vosr::Error& failure) {
+        set_err(err, err_len, "%s", failure.message.c_str());
+        return VOSR_ERROR;
+    }
     if (rc != 0) {
-        set_err(err, err_len, "vosr stage failed with status %d (see the producer diagnostics)",
-                rc);
+        set_err(err, err_len, "vosr stage failed with status %d (see the producer diagnostics)", rc);
         return VOSR_ERROR;
     }
     if (out.size() != (size_t)3 * w * h || w <= 0 || h <= 0) {

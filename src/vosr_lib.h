@@ -5,9 +5,9 @@
 // and writes raw RGB8 pixels: no image file is written and no process is spawned.
 //
 // Thread safety: a session is not thread safe. Serialise calls per session; separate sessions are
-// independent devices. Fatal device or weight-contract failures inside the stages abort with the
-// diagnostic on stderr, as the command line tool always did; every caller mistake this ABI can
-// see (paths, dimensions, stride, settings) is reported through `err` with a nonzero status.
+// independent devices. Every failure this ABI can observe (paths, dimensions, stride, settings,
+// malformed weights, device or kernel errors) is reported through `err` with a nonzero status and
+// leaves the host process running; the stage diagnostic also goes to stderr as the tool prints it.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -48,11 +48,9 @@ typedef struct vosr_timings {
     double wall_ms;
 } vosr_timings;
 
-// Producer defaults (512/64 tiles, 512/64 VAE tiles, batch 8, one step, seed 42, wavelet fix).
-int vosr_settings_default(vosr_settings* out, char* err, size_t err_len);
-
 // Read tiling, sampling and postprocess from a generation.json produced with the weights.
-// Unsupported or missing values are an error; nothing is guessed.
+// This is the only recipe source: missing, mistyped or unsupported values are an error, and
+// vosr_upscale_rgb8 rejects a NULL settings struct instead of substituting defaults.
 int vosr_settings_from_generation_json(const char* path, vosr_settings* out, char* err,
                                        size_t err_len);
 
@@ -67,8 +65,8 @@ const char* vosr_device_name(const vosr_session* session);
 
 // Restores one RGB8 image. `stride` is the input row stride in bytes (>= width*3); output is
 // tightly packed, (height*upscale) rows of (width*upscale) RGB pixels, released with
-// vosr_image_free. `settings` may be NULL for the producer defaults. On failure the output
-// pointers stay NULL and `err` holds the reason or the failing stage.
+// vosr_image_free. `settings` is required. On failure the output pointers stay NULL and `err`
+// holds the reason or the failing stage's own diagnostic.
 int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, int32_t height,
                       int32_t stride, const vosr_settings* settings, uint8_t** out_rgb,
                       int32_t* out_width, int32_t* out_height, vosr_timings* timings, char* err,

@@ -65,6 +65,7 @@
 // ===========================================================================
 
 #include "vosr_model.h"
+#include "vosr_fail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -146,8 +147,7 @@ struct KTileNorm {
 const float* f32_tensor(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
     if (t.dtype != "F32") {
-        fprintf(stderr, "dit: tensor '%s' must be F32 (got %s)\n", name.c_str(), t.dtype.c_str());
-        abort();
+        vosr::fail("dit: tensor '%s' must be F32 (got %s)\n", name.c_str(), t.dtype.c_str());
     }
     return t.f32();
 }
@@ -155,11 +155,10 @@ const float* f32_tensor(const SafetensorsFile& w, const std::string& name) {
 const void* wmat_i8(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
     if (t.dtype != "I8") {
-        fprintf(stderr,
+        vosr::fail(
                 "dit: tensor '%s' has dtype %s; the W8A8 path requires int8 weights (I8).\n"
                 "     Re-pack the checkpoint, or point -c at vosr2_fp16 for the F16 path.\n",
                 name.c_str(), t.dtype.c_str());
-        abort();
     }
     return t.data;
 }
@@ -167,9 +166,8 @@ const void* wmat_i8(const SafetensorsFile& w, const std::string& name) {
 const void* wmat_f16(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
     if (t.dtype != "F16") {
-        fprintf(stderr, "dit: tensor '%s' has dtype %s; the FP16 path requires F16 weights.\n",
+        vosr::fail("dit: tensor '%s' has dtype %s; the FP16 path requires F16 weights.\n",
                 name.c_str(), t.dtype.c_str());
-        abort();
     }
     return t.data;
 }
@@ -179,9 +177,8 @@ bool is_i8(const SafetensorsFile& w, const std::string& name) {
     const std::string& dt = w.get(name).dtype;
     if (dt == "I8") return true;
     if (dt == "F16") return false;
-    fprintf(stderr, "dit: tensor '%s' has unsupported dtype %s (want I8 or F16)\n",
+    vosr::fail("dit: tensor '%s' has unsupported dtype %s (want I8 or F16)\n",
             name.c_str(), dt.c_str());
-    abort();
 }
 
 const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
@@ -190,8 +187,7 @@ const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
         const std::string cand = weight_name + s;
         if (w.has(cand)) return w.get(cand).data;
     }
-    fprintf(stderr, "dit: missing weight scale for '%s'\n", weight_name.c_str());
-    abort();
+    vosr::fail("dit: missing weight scale for '%s'\n", weight_name.c_str());
 }
 
 // optional debug taps (VOSR_DUMP_DIR), read only after the command buffer completed
@@ -390,14 +386,12 @@ std::vector<float> linear(const TensorView& W, const TensorView& b, const std::v
     const int64_t n = W.shape[0];
     const int64_t k = W.shape[1];
     if ((int64_t)x.size() != k) {
-        fprintf(stderr, "dit: modulation linear input mismatch %zu vs %lld\n", x.size(),
+        vosr::fail("dit: modulation linear input mismatch %zu vs %lld\n", x.size(),
                 (long long)k);
-        abort();
     }
     if (W.dtype != "F32" || b.dtype != "F32") {
-        fprintf(stderr, "dit: modulation weights must be F32 (got %s / %s)\n", W.dtype.c_str(),
+        vosr::fail("dit: modulation weights must be F32 (got %s / %s)\n", W.dtype.c_str(),
                 b.dtype.c_str());
-        abort();
     }
     std::vector<float> y((size_t)n, 0.0f);
     const float* w = W.f32();
@@ -482,9 +476,8 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     const int ntiles = (int)tile_coords.size();
     if (ntiles == 0) return;
     if (lt_size != DIT_SIDE) {
-        fprintf(stderr, "dit: tile side %d is not supported; the DiT kernels implement the %d "
+        vosr::fail("dit: tile side %d is not supported; the DiT kernels implement the %d "
                         "latent pixel training tile\n", lt_size, DIT_SIDE);
-        abort();
     }
     const int bmax = std::max(1, batch_tiles);
     const int D = DIT_DIM;
@@ -502,8 +495,7 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
         mods_gpu = dev.alloc(sizeof(float) * mods_cpu.size());
         fin_gpu = dev.alloc(sizeof(float) * fin_cpu.size());
         if (!mods_gpu.ok() || !fin_gpu.ok()) {
-            fprintf(stderr, "dit: modulation buffer allocation failed\n");
-            abort();
+            vosr::fail("dit: modulation buffer allocation failed\n");
         }
         memcpy(mods_gpu.p, mods_cpu.data(), sizeof(float) * mods_cpu.size());
         memcpy(fin_gpu.p, fin_cpu.data(), sizeof(float) * fin_cpu.size());

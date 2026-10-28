@@ -1,4 +1,5 @@
 #include "safetensors.h"
+#include "vosr_fail.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -183,8 +184,7 @@ bool SafetensorsFile::has(const std::string& name) const {
 const TensorView& SafetensorsFile::get(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) {
-        fprintf(stderr, "SafetensorsFile: missing required tensor '%s'\n", name.c_str());
-        abort();
+        vosr::fail("SafetensorsFile: missing required tensor '%s'\n", name.c_str());
     }
     return it->second;
 }

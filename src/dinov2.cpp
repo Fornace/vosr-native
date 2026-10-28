@@ -68,6 +68,7 @@
 // ===========================================================================
 
 #include "vosr_model.h"
+#include "vosr_fail.h"
 
 #include <algorithm>
 #include <cmath>
@@ -125,9 +126,8 @@ bool is_i8(const SafetensorsFile& w, const std::string& name) {
     const std::string& dt = w.get(name).dtype;
     if (dt == "I8") return true;
     if (dt == "F16") return false;
-    fprintf(stderr, "dinov2: tensor '%s' has unsupported dtype %s (want I8 or F16)\n",
+    vosr::fail("dinov2: tensor '%s' has unsupported dtype %s (want I8 or F16)\n",
             name.c_str(), dt.c_str());
-    abort();
 }
 
 const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
@@ -146,16 +146,14 @@ const void* wscale(const SafetensorsFile& w, const std::string& weight_name) {
             if (w.has(cand)) return w.get(cand).data;
         }
     }
-    fprintf(stderr, "dinov2: missing weight scale for '%s'\n", weight_name.c_str());
-    abort();
+    vosr::fail("dinov2: missing weight scale for '%s'\n", weight_name.c_str());
 }
 
 const float* f32_tensor(const SafetensorsFile& w, const std::string& name) {
     const TensorView& t = w.get(name);
     if (t.dtype != "F32") {
-        fprintf(stderr, "dinov2: tensor '%s' must be F32 (got %s)\n", name.c_str(),
+        vosr::fail("dinov2: tensor '%s' must be F32 (got %s)\n", name.c_str(),
                 t.dtype.c_str());
-        abort();
     }
     return t.f32();
 }

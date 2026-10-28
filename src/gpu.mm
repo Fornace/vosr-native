@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "gpu.h"
+#include "vosr_fail.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -128,8 +129,7 @@ Buf& Device::scratch(const char* name, size_t bytes) {
     if (b.ok()) impl_->bufreg.erase((uintptr_t)b.p);
     b = alloc_locked(impl_, bytes);
     if (!b.ok()) {
-        fprintf(stderr, "vosr::gpu: scratch '%s' allocation of %zu bytes failed\n", name, bytes);
-        abort();
+        vosr::fail("vosr::gpu: scratch '%s' allocation of %zu bytes failed\n", name, bytes);
     }
     return b;
 }
@@ -230,9 +230,8 @@ static void flush_and_time(Impl* im, double* wall_ms, double* gpu_ms) {
         im->pending_name.clear();
     }
     if (cmd.error) {
-        fprintf(stderr, "vosr::gpu: command buffer error: %s\n",
+        vosr::fail("vosr::gpu: command buffer error: %s\n",
                 cmd.error.localizedDescription.UTF8String);
-        abort();
     }
     if (wall_ms) *wall_ms = wall;
     if (gpu_ms) *gpu_ms = gpu;
@@ -290,7 +289,7 @@ void Device::dispatch(const std::string& kernel,
         [impl_->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     id<MTLComputePipelineState> ps = get_pipeline(impl_, kernel);
-    if (!ps) abort();
+    if (!ps) vosr::fail("vosr::gpu: no pipeline for kernel '%s'\n", kernel.c_str());
     [impl_->enc setComputePipelineState:ps];
 
     uint32_t slot = 0;
@@ -314,8 +313,7 @@ void Device::dispatch(const std::string& kernel,
                 continue;
             }
         }
-        fprintf(stderr, "vosr::gpu: unregistered buffer %p at arg %zu for kernel '%s'\n", bp, i, kernel.c_str());
-        abort();
+        vosr::fail("vosr::gpu: unregistered buffer %p at arg %zu for kernel '%s'\n", bp, i, kernel.c_str());
     }
     if (threadgroup_mem_bytes > 0) {
         size_t aligned_tg = (threadgroup_mem_bytes + 15) & ~size_t(15);
@@ -323,9 +321,8 @@ void Device::dispatch(const std::string& kernel,
     }
     MTLSize tg = MTLSizeMake(tx, ty, tz);
     if (tg.width * tg.height * tg.depth > ps.maxTotalThreadsPerThreadgroup) {
-        fprintf(stderr, "vosr::gpu: threadgroup %ux%ux%u exceeds max %lu for '%s'\n",
+        vosr::fail("vosr::gpu: threadgroup %ux%ux%u exceeds max %lu for '%s'\n",
                 tx, ty, tz, (unsigned long)ps.maxTotalThreadsPerThreadgroup, kernel.c_str());
-        abort();
     }
     MTLSize grid = MTLSizeMake(gx, gy, gz);
     [impl_->enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
