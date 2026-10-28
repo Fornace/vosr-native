@@ -144,6 +144,19 @@ struct RunOptions {
 // Public in-process pipeline entry point implemented in src/pipeline.mm
 int run_vosr(const RunOptions& opt, VosrTimings* timings);
 
+// Monotonic milliseconds since the first call, shared by the pipeline and the C ABI.
+double now_ms();
+
+// Internal: one already-decoded planar RGB image (f32 [3][H0][W0], [0,1]) through the whole
+// pipeline, with the same geometry, tiling and settings as run_vosr. `started_ms` is the call's
+// entry timestamp (now_ms() semantics) so `resize_ms` covers everything before the GPU resize.
+// Writes the restored 8-bit RGB pixels ([3][*result_h][*result_w], row-major) the pipeline would
+// otherwise save. Returns 0 or a nonzero stage status; a nonzero return carries no pixels.
+int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float* src01,
+                   int W0, int H0, const VosrConfig& cfg, const std::string& dump_dir,
+                   double started_ms, std::vector<uint8_t>* out_rgb, int* result_w,
+                   int* result_h, VosrTimings* timings);
+
 // Stage entry points implemented in src/vae.cpp, src/dinov2.cpp, src/dit.cpp
 void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* lq_rgb, int H, int W,

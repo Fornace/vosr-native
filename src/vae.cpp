@@ -606,7 +606,6 @@ void run_tile_norm(gpu::Device& dev, int C, int H, int W, const void* acc, const
 
 struct VaeScratch {
     gpu::Buf in, out, cur, nxt, tmp, skip, xp;
-    int64_t max_pix = -1;
 
     VaeAct* curf() const { return cur.as<VaeAct>(); }
     VaeAct* nxtf() const { return nxt.as<VaeAct>(); }
@@ -615,35 +614,24 @@ struct VaeScratch {
     void* xpp() const { return xp.p; }
 };
 
-void release_scratch(VaeScratch& s, gpu::Device& dev) {
-    for (gpu::Buf* b : {&s.in, &s.out, &s.cur, &s.nxt, &s.tmp, &s.skip, &s.xp}) {
-        if (b->ok()) dev.free_buf(*b);
-    }
-    s.max_pix = -1;
-}
-
-void ensure_scratch(gpu::Device& dev, VaeScratch& s, int64_t max_pix, int tile_h, int tile_w) {
-    if (s.max_pix >= max_pix && s.in.ok() && s.xp.ok()) return;
-    release_scratch(s, dev);
+// Scratch comes from the device's own named cache (gpu::Device::scratch): reused across calls on
+// one device, released with it, and never inherited by a different device.
+VaeScratch ensure_scratch(gpu::Device& dev, int64_t max_pix, int tile_h, int tile_w) {
+    VaeScratch s;
     const size_t f = sizeof(float);
     const size_t a = sizeof(VaeAct);
     // padded F16 conv input. The largest plane is the last 2x upsample staging,
     // [192][P+2][P+2] (P = tile_h); norm pads are [96][P+2][P+2] at most, the mid-block
     // staging [384][P/2+2][P/2+2]. Size for the 192 channel staging plus margin.
     const int64_t pad_elems = (int64_t)192 * (tile_h + 4) * (tile_w + 4);
-    s.in = dev.alloc((size_t)(16 * max_pix) * f);
-    s.out = dev.alloc((size_t)(16 * max_pix) * f);
-    s.cur = dev.alloc((size_t)(96 * max_pix) * a);
-    s.nxt = dev.alloc((size_t)(96 * max_pix) * a);
-    s.tmp = dev.alloc((size_t)(96 * max_pix) * a);
-    s.skip = dev.alloc((size_t)(48 * max_pix) * a);
-    s.xp = dev.alloc((size_t)pad_elems * sizeof(uint16_t));
-    if (!s.in.ok() || !s.out.ok() || !s.cur.ok() || !s.nxt.ok() || !s.tmp.ok() || !s.skip.ok() ||
-        !s.xp.ok()) {
-        fprintf(stderr, "vae: scratch allocation failed for max_pix=%lld\n", (long long)max_pix);
-        abort();
-    }
-    s.max_pix = max_pix;
+    s.in = dev.scratch("vae.in", (size_t)(16 * max_pix) * f);
+    s.out = dev.scratch("vae.out", (size_t)(16 * max_pix) * f);
+    s.cur = dev.scratch("vae.cur", (size_t)(96 * max_pix) * a);
+    s.nxt = dev.scratch("vae.nxt", (size_t)(96 * max_pix) * a);
+    s.tmp = dev.scratch("vae.tmp", (size_t)(96 * max_pix) * a);
+    s.skip = dev.scratch("vae.skip", (size_t)(48 * max_pix) * a);
+    s.xp = dev.scratch("vae.xp", (size_t)pad_elems * sizeof(uint16_t));
+    return s;
 }
 
 // ---------------------------------------------------------------------------
@@ -886,32 +874,18 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
         w_pos = make_tile_grid(lw_p, lt, ov);
     }
 
-    static VaeScratch s;
     const int tile_h = single ? lh_p : lt;
     const int tile_w = single ? lw_p : lt;
     const int64_t tile_pix = (int64_t)tile_h * AE_FACTOR * tile_w * AE_FACTOR;
-    ensure_scratch(dev, s, tile_pix, tile_h * AE_FACTOR, tile_w * AE_FACTOR);
+    VaeScratch s = ensure_scratch(dev, tile_pix, tile_h * AE_FACTOR, tile_w * AE_FACTOR);
 
     const int lc = 16;
     const int th = tile_h, tw = tile_w;
-    auto ensure_buf = [&](gpu::Buf& b, size_t need) -> gpu::Buf& {
-        if (!b.ok() || b.bytes < need) {
-            if (b.ok()) dev.free_buf(b);
-            b = dev.alloc(need);
-        }
-        return b;
-    };
-    static gpu::Buf s_acc, s_wacc, s_gw, s_lat;
-    gpu::Buf& acc = ensure_buf(s_acc, sizeof(float) * (size_t)lc * lh_p * lw_p);
-    gpu::Buf& wacc = ensure_buf(s_wacc, sizeof(float) * (size_t)lh_p * lw_p);
-    gpu::Buf& gw = ensure_buf(s_gw, sizeof(float) * (size_t)lc * th * tw);
-    gpu::Buf& lat = ensure_buf(s_lat, sizeof(float) * (size_t)lc * lh_p * lw_p);
-    static gpu::Buf s_src; // the whole padded image, uploaded once
-    gpu::Buf& src_g = ensure_buf(s_src, sizeof(float) * (size_t)3 * Hp * Wp);
-    if (!acc.ok() || !wacc.ok() || !gw.ok() || !lat.ok() || !src_g.ok()) {
-        fprintf(stderr, "vae encode: blend buffers allocation failed\n");
-        abort();
-    }
+    gpu::Buf& acc = dev.scratch("vae.enc.acc", sizeof(float) * (size_t)lc * lh_p * lw_p);
+    gpu::Buf& wacc = dev.scratch("vae.enc.wacc", sizeof(float) * (size_t)lh_p * lw_p);
+    gpu::Buf& gw = dev.scratch("vae.enc.gw", sizeof(float) * (size_t)lc * th * tw);
+    gpu::Buf& lat = dev.scratch("vae.enc.lat", sizeof(float) * (size_t)lc * lh_p * lw_p);
+    gpu::Buf& src_g = dev.scratch("vae.enc.src", sizeof(float) * (size_t)3 * Hp * Wp);
     memset(acc.p, 0, sizeof(float) * (size_t)lc * lh_p * lw_p);
     memset(wacc.p, 0, sizeof(float) * (size_t)lh_p * lw_p);
     memcpy(src_g.p, src, sizeof(float) * (size_t)3 * Hp * Wp);
@@ -983,28 +957,18 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
         w_pos = make_tile_grid(lw, lt, ov);
     }
 
-    static VaeScratch s;
     const int tile_lh = single ? lh : lt;
     const int tile_lw = single ? lw : lt;
-    const int64_t tile_pix = (int64_t)tile_lh * AE_FACTOR * tile_lw * AE_FACTOR;
-    ensure_scratch(dev, s, tile_pix, tile_lh * AE_FACTOR, tile_lw * AE_FACTOR);
+    VaeScratch s = ensure_scratch(dev, (int64_t)tile_lh * AE_FACTOR * tile_lw * AE_FACTOR,
+                                  tile_lh * AE_FACTOR, tile_lw * AE_FACTOR);
 
     const int ph = tile_lh * AE_FACTOR;
     const int pw = tile_lw * AE_FACTOR;
-    auto ensure_buf = [&](gpu::Buf& b, size_t need) -> gpu::Buf& {
-        if (!b.ok() || b.bytes < need) {
-            if (b.ok()) dev.free_buf(b);
-            b = dev.alloc(need);
-        }
-        return b;
-    };
-    static gpu::Buf s_acc, s_wacc, s_gw, s_pix;
-    gpu::Buf& acc = ensure_buf(s_acc, sizeof(float) * 3 * (size_t)out_h * out_w);
-    gpu::Buf& wacc = ensure_buf(s_wacc, sizeof(float) * (size_t)out_h * out_w);
-    gpu::Buf& gw = ensure_buf(s_gw, sizeof(float) * 3 * (size_t)ph * pw);
-    gpu::Buf& pix = ensure_buf(s_pix, sizeof(float) * 3 * (size_t)out_h * out_w);
-    static gpu::Buf s_src; // the whole latent canvas, uploaded once
-    gpu::Buf& src_g = ensure_buf(s_src, sizeof(float) * (size_t)16 * lh * lw);
+    gpu::Buf& acc = dev.scratch("vae.dec.acc", sizeof(float) * 3 * (size_t)out_h * out_w);
+    gpu::Buf& wacc = dev.scratch("vae.dec.wacc", sizeof(float) * (size_t)out_h * out_w);
+    gpu::Buf& gw = dev.scratch("vae.dec.gw", sizeof(float) * 3 * (size_t)ph * pw);
+    gpu::Buf& pix = dev.scratch("vae.dec.pix", sizeof(float) * 3 * (size_t)out_h * out_w);
+    gpu::Buf& src_g = dev.scratch("vae.dec.src", sizeof(float) * (size_t)16 * lh * lw);
     if (!acc.ok() || !wacc.ok() || !gw.ok() || !pix.ok() || !src_g.ok()) {
         fprintf(stderr, "vae decode: blend buffers allocation failed\n");
         abort();

@@ -27,6 +27,12 @@ public:
     void free_buf(Buf& b);
     Buf wrap(const void* page_aligned_ptr, size_t bytes);
 
+    // Named scratch buffer owned by this device: one entry per name, grown when `bytes` grows,
+    // released with the device. Repeated in-process calls reuse the same GPU memory, and a new
+    // device never inherits another device's buffers. The reference stays valid for the life of
+    // the device. Allocation failure aborts with the name and size, as the stages do elsewhere.
+    Buf& scratch(const char* name, size_t bytes);
+
     void begin();
     // Binds params at [[buffer(0)]] (if param_bytes > 0), and buffers[i] at [[buffer(i + 1)]] (or [[buffer(i)]] if param_bytes == 0).
     // Emits a buffer memory barrier before dispatch when staying inside the same command encoder.

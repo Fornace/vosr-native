@@ -26,6 +26,7 @@ struct Impl {
     id<MTLComputeCommandEncoder> enc = nil;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
     std::map<uintptr_t, RegEntry> bufreg;
+    std::unordered_map<std::string, Buf> scratch;
     std::mutex mutex;
     bool has_dispatched_in_enc = false;
     // Opt-in GPU timing (VOSR_PROFILE=<substr>[,<substr>...] or "all"): the command buffer is
@@ -42,9 +43,18 @@ struct Impl {
 
 static Impl* g_impl = nullptr;
 Device::Device() = default;
-Device::~Device() { delete impl_; }
+Device::~Device() {
+    if (g_impl == impl_) g_impl = nullptr; // dump_profile must not read a destroyed device
+    delete impl_;
+}
 
 bool Device::init(const std::string& metallib_path) {
+    // Re-initialising a device discards the previous one and its scratch cache: every buffer the
+    // earlier device allocated belongs to it.
+    if (impl_) {
+        if (g_impl == impl_) g_impl = nullptr;
+        delete impl_;
+    }
     impl_ = new Impl();
     impl_->device = MTLCreateSystemDefaultDevice();
     if (!impl_->device) {
@@ -89,21 +99,38 @@ size_t Device::allocated_bytes() const {
     return (size_t)impl_->device.currentAllocatedSize;
 }
 
-Buf Device::alloc(size_t bytes) {
-    std::lock_guard<std::mutex> lk(impl_->mutex);
+static Buf alloc_locked(Impl* im, size_t bytes) {
     Buf b;
     if (bytes == 0) bytes = 256;
     bytes = (bytes + 255) & ~size_t(255);
-    id<MTLBuffer> buf = [impl_->device newBufferWithLength:bytes
+    id<MTLBuffer> buf = [im->device newBufferWithLength:bytes
         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!buf) {
         fprintf(stderr, "vosr::gpu: alloc failed for %zu bytes\n", bytes);
         return b;
     }
     uintptr_t addr = (uintptr_t)buf.contents;
-    impl_->bufreg[addr] = {addr, bytes, buf};
+    im->bufreg[addr] = {addr, bytes, buf};
     b.p = buf.contents;
     b.bytes = bytes;
+    return b;
+}
+
+Buf Device::alloc(size_t bytes) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    return alloc_locked(impl_, bytes);
+}
+
+Buf& Device::scratch(const char* name, size_t bytes) {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    Buf& b = impl_->scratch[name];
+    if (b.ok() && b.bytes >= bytes) return b;
+    if (b.ok()) impl_->bufreg.erase((uintptr_t)b.p);
+    b = alloc_locked(impl_, bytes);
+    if (!b.ok()) {
+        fprintf(stderr, "vosr::gpu: scratch '%s' allocation of %zu bytes failed\n", name, bytes);
+        abort();
+    }
     return b;
 }
 

@@ -592,47 +592,33 @@ void run_dit_batched_step(gpu::Device& dev, const SafetensorsFile& weights,
     // the W8A8 path: each is written once and read once by a row kernel, and at B = 8 the f32
     // copies moved 1.2 GB per block. The residual stream `x` and the final layer stay f32.
     const size_t act_elem = dit_i8 ? 2 : 4;
-    auto ensure = [&](gpu::Buf& b, size_t n_elems, size_t elem) -> gpu::Buf& {
-        const size_t need = n_elems * elem;
-        if (!b.ok() || b.bytes < need) {
-            if (b.ok()) dev.free_buf(b);
-            b = dev.alloc(need);
-            if (!b.ok()) {
-                fprintf(stderr, "dit: allocation of %zu bytes failed\n", need);
-                abort();
-            }
-        }
-        return b;
-    };
     const size_t lat_elems = (size_t)LAT_CH * lh * lw;
-    static gpu::Buf s_lq, s_z, s_coords, s_x, s_xq, s_xs, s_qkv, s_q, s_k, s_v;
-    static gpu::Buf s_attn, s_x12, s_hq, s_hs, s_ut, s_zca, s_zcai, s_zcas, s_xmod;
-    static gpu::Buf s_acc, s_wacc, s_gw, s_blend;
-
-    gpu::Buf& b_lq = ensure(s_lq, lat_elems, 4);
-    gpu::Buf& b_z = ensure(s_z, lat_elems, 4);
-    gpu::Buf& b_coords = ensure(s_coords, (size_t)bmax * 2, 4);
-    gpu::Buf& b_x = ensure(s_x, (size_t)rows_max * D, 4);
-    gpu::Buf& b_xq = ensure(s_xq, (size_t)rows_max * D, 1);
-    gpu::Buf& b_xs = ensure(s_xs, (size_t)rows_max, 4);
-    gpu::Buf& b_qkv = ensure(s_qkv, (size_t)rows_max * 3 * D, act_elem);
-    gpu::Buf& b_q = ensure(s_q, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf& b_k = ensure(s_k, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf& b_v = ensure(s_v, (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM, 2);
-    gpu::Buf& b_attn = ensure(s_attn, (size_t)rows_max * D, act_elem);
-    gpu::Buf& b_x12 = ensure(s_x12, (size_t)rows_max * DIT_HIDDEN12, act_elem);
+    // Device-owned scratch: one entry per name, reused across calls and released with the device
+    // (gpu::Device::scratch), so repeated in-process runs never inherit another device's buffers.
+    gpu::Buf& b_lq = dev.scratch("dit.lq", lat_elems * 4);
+    gpu::Buf& b_z = dev.scratch("dit.z", lat_elems * 4);
+    gpu::Buf& b_coords = dev.scratch("dit.coords", (size_t)bmax * 2 * 4);
+    gpu::Buf& b_x = dev.scratch("dit.x", (size_t)rows_max * D * 4);
+    gpu::Buf& b_xq = dev.scratch("dit.xq", (size_t)rows_max * D);
+    gpu::Buf& b_xs = dev.scratch("dit.xs", (size_t)rows_max * 4);
+    gpu::Buf& b_qkv = dev.scratch("dit.qkv", (size_t)rows_max * 3 * D * act_elem);
+    gpu::Buf& b_q = dev.scratch("dit.q", (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM * 2);
+    gpu::Buf& b_k = dev.scratch("dit.k", (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM * 2);
+    gpu::Buf& b_v = dev.scratch("dit.v", (size_t)bmax * DIT_HEADS * TOK * DIT_HEAD_DIM * 2);
+    gpu::Buf& b_attn = dev.scratch("dit.attn", (size_t)rows_max * D * act_elem);
+    gpu::Buf& b_x12 = dev.scratch("dit.x12", (size_t)rows_max * DIT_HIDDEN12 * act_elem);
     // f32 stand-in for the final-layer input; only the W8A8 path needs it (attn is half there)
-    gpu::Buf& b_xmod = dit_i8 ? ensure(s_xmod, (size_t)rows_max * D, 4) : s_xmod;
-    gpu::Buf& b_hq = ensure(s_hq, (size_t)rows_max * DIT_HIDDEN, dit_i8 ? 1 : 4);
-    gpu::Buf& b_hs = ensure(s_hs, (size_t)rows_max, 4);
-    gpu::Buf& b_ut = ensure(s_ut, (size_t)bmax * LAT_CH * DIT_SIDE * DIT_SIDE, 4);
-    gpu::Buf& b_zca = ensure(s_zca, (size_t)rows_max * D, 4);
-    gpu::Buf& b_zcai = ensure(s_zcai, (size_t)rows_max * D, 1);
-    gpu::Buf& b_zcas = ensure(s_zcas, (size_t)rows_max, 4);
-    gpu::Buf& b_acc = ensure(s_acc, (size_t)LAT_CH * lh * lw, 4);
-    gpu::Buf& b_wacc = ensure(s_wacc, (size_t)lh * lw, 4);
-    gpu::Buf& b_gw = ensure(s_gw, (size_t)LAT_CH * DIT_SIDE * DIT_SIDE, 4);
-    gpu::Buf& b_blend = ensure(s_blend, (size_t)LAT_CH * lh * lw, 4);
+    gpu::Buf& b_xmod = dit_i8 ? dev.scratch("dit.xmod", (size_t)rows_max * D * 4) : b_attn;
+    gpu::Buf& b_hq = dev.scratch("dit.hq", (size_t)rows_max * DIT_HIDDEN * (dit_i8 ? 1 : 4));
+    gpu::Buf& b_hs = dev.scratch("dit.hs", (size_t)rows_max * 4);
+    gpu::Buf& b_ut = dev.scratch("dit.ut", (size_t)bmax * LAT_CH * DIT_SIDE * DIT_SIDE * 4);
+    gpu::Buf& b_zca = dev.scratch("dit.zca", (size_t)rows_max * D * 4);
+    gpu::Buf& b_zcai = dev.scratch("dit.zcai", (size_t)rows_max * D);
+    gpu::Buf& b_zcas = dev.scratch("dit.zcas", (size_t)rows_max * 4);
+    gpu::Buf& b_acc = dev.scratch("dit.acc", (size_t)LAT_CH * lh * lw * 4);
+    gpu::Buf& b_wacc = dev.scratch("dit.wacc", (size_t)lh * lw * 4);
+    gpu::Buf& b_gw = dev.scratch("dit.gw", (size_t)LAT_CH * DIT_SIDE * DIT_SIDE * 4);
+    gpu::Buf& b_blend = dev.scratch("dit.blend", (size_t)LAT_CH * lh * lw * 4);
 
     gpu::Buf& b_caq2 = b_q;
     gpu::Buf& b_cak = b_k;

@@ -74,7 +74,11 @@ fi
 
 ln -sfn "$HERE/build/vosr-native" "$W8A8_DIR/vosr-native"
 ln -sfn "$HERE/build/vosr.metallib" "$W8A8_DIR/vosr.metallib"
+# In-process C ABI: the archive plus its Clang module map, so hosts link the installed reference.
+ln -sfn "$HERE/build/libvosr.a" "$W8A8_DIR/libvosr.a"
+ln -sfn "$HERE/ffi" "$W8A8_DIR/include"
 ln -sfn "vosr2-w8a8" "$CURRENT"
 
 echo "installed $CURRENT -> vosr2-w8a8"
 echo "run: $CURRENT/vosr-native -i input.jpg -o output.png -u 2"
+echo "link: -I $CURRENT/include -L $CURRENT -lvosr  (src/vosr_lib.h, in-process)"

@@ -1,0 +1,8 @@
+// Clang module for hosts that consume libvosr.a (Swift: `import CVosr`).
+// Build with -I <this directory> -L <the directory holding libvosr.a>; the archive and this
+// module map are published together by install.sh into ~/Models/vosr2-current.
+module CVosr {
+  header "../src/vosr_lib.h"
+  link "vosr"
+  export *
+}

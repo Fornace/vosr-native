@@ -71,6 +71,38 @@ git clone matchbox::github/Fornace/vosr-native ~/works/repos/vosr-native
 | `--even-tiles` | off | evenly spaced tile starts instead of tail snapping |
 | `--warmup` | off | run the input list twice, time the second pass |
 
+### In-process library (`libvosr.a`, `src/vosr_lib.h`)
+
+Hosts that already hold pixels (a Swift/Objective-C app, an agent loop restoring crops) link the
+same pipeline instead of spawning the CLI:
+
+```bash
+build/libvosr.a                      # built by build.sh next to vosr-native and vosr.metallib
+~/Models/vosr2-current/libvosr.a     # install.sh links the archive and include -> ffi
+~/Models/vosr2-current/include       # Clang module map: Swift `import CVosr`
+```
+
+The C ABI keeps one Metal device and one loaded weight file per session, reads the recipe from the
+installed `generation.json` (`vosr_settings_from_generation_json`), and restores raw RGB8 in and
+out. `vosr_upscale_rgb8` runs the identical geometry as the CLI, including the reflect pad and
+crop-back for crops below the 512 px DiT tile, and reports per-stage timings.
+
+### In-process library (`libvosr.a`, `src/vosr_lib.h`)
+
+Hosts that already hold pixels (a Swift/Objective-C app, an agent loop restoring crops) link the
+same pipeline instead of spawning the CLI:
+
+```bash
+build/libvosr.a                      # built by build.sh next to vosr-native and vosr.metallib
+~/Models/vosr2-current/libvosr.a     # install.sh links the archive and include -> ffi
+~/Models/vosr2-current/include       # Clang module map: Swift `import CVosr`
+```
+
+The C ABI keeps one Metal device and one loaded weight file per session, reads the recipe from the
+installed `generation.json` (`vosr_settings_from_generation_json`), and restores raw RGB8 in and
+out. `vosr_upscale_rgb8` runs the identical geometry as the CLI, including the reflect pad and
+crop-back for crops below the 512 px DiT tile, and reports per-stage timings.
+
 Per-dispatch GPU profiling is available at run time via `VOSR_PROFILE=all` or `VOSR_PROFILE=<substr>`. Full optimization details and kernel A/B tables are in [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md); the host-to-shader ABI contract is in [`src/kernel_abi.md`](src/kernel_abi.md).
 
 ---
@@ -156,6 +188,10 @@ Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 | `src/gpu.mm`, `src/gpu.h` | Metal device, buffers, dispatch, metallib loading, `VOSR_PROFILE` timer |
 | `src/safetensors.cpp`, `src/safetensors.h` | zero-copy mmap reader for page-aligned packed weight files |
 | `src/vosr_model.h` | kernel argument structs, config, stage entry points |
+| `src/vosr_lib.h`, `src/vosr_lib.mm` | C ABI for in-process use: session lifetime, generation.json binding, RGB8 in/out |
+| `ffi/module.modulemap` | Clang module (`CVosr`) for Swift hosts, published by install.sh |
+| `src/vosr_lib.h`, `src/vosr_lib.mm` | C ABI for in-process use: session lifetime, generation.json binding, RGB8 in/out |
+| `ffi/module.modulemap` | Clang module (`CVosr`) for Swift hosts, published by install.sh |
 | `shaders/vae_ops.metal` | VAE convs, norms, attention, upsample, tiling, resize, wavelet |
 | `shaders/dit_attn.metal` | patch embed, qkv prep, register-Q flash attention, DINOv2 kernels |
 | `shaders/convrot_gemm.metal` | branchless H256 quantize, fused norm/swiglu, swizzled tensor GEMMs |

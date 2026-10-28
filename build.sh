@@ -39,7 +39,7 @@ done
 xcrun -sdk macosx metallib "${airs[@]}" -o "$BUILD/vosr.metallib"
 echo "built $BUILD/vosr.metallib (${#airs[@]} shader modules)"
 
-# ---- host ----
+# ---- host library (src/*.cpp, src/*.mm: the pipeline plus the C ABI in src/vosr_lib.h) ----
 objs=()
 for f in "$ROOT"/src/*.cpp; do
   o="$BUILD/$(basename "${f%.cpp}").o"
@@ -51,6 +51,11 @@ for f in "$ROOT"/src/*.mm; do
   clang++ "${OBJCXXFLAGS[@]}" -c "$f" -o "$o"
   objs+=("$o")
 done
+rm -f "$BUILD/libvosr.a"
+ar rcs "$BUILD/libvosr.a" "${objs[@]}"
+echo "built $BUILD/libvosr.a"
+
+# ---- command line tool: the same objects plus tools/main.mm ----
 for f in "$ROOT"/tools/*.mm; do
   o="$BUILD/$(basename "${f%.mm}").o"
   clang++ "${OBJCXXFLAGS[@]}" -c "$f" -o "$o"
