@@ -30,7 +30,8 @@ public:
     // Named scratch buffer owned by this device: one entry per name, grown when `bytes` grows,
     // released with the device. Repeated in-process calls reuse the same GPU memory, and a new
     // device never inherits another device's buffers. The reference stays valid for the life of
-    // the device. Allocation failure aborts with the name and size, as the stages do elsewhere.
+    // the device. Allocation failure goes through vosr::fail with the name and size, which prints
+    // the diagnostic and throws, as the stages' other fatal paths do.
     Buf& scratch(const char* name, size_t bytes);
 
     void begin();

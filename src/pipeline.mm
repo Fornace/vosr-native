@@ -534,9 +534,10 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     // ---- output pixels ----
     dev.set_profile_label("image");
     t_stage = now_ms();
-    static std::vector<uint8_t> s_rgb_out;
-    s_rgb_out.resize((size_t)3 * opix);
-    uint8_t* rgb = s_rgb_out.data();
+    // Host pixels are per call: a process-static buffer would be shared by every session and
+    // every concurrent call in this process.
+    std::vector<uint8_t> rgb_out((size_t)3 * opix);
+    uint8_t* rgb = rgb_out.data();
     vImage_Buffer dst_buf{rgb, (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)3 * Ow};
     if (cfg.wavelet_fix) {
         gpu::Buf& g_wsrc = ensure("pipe.wsrc", sizeof(float) * 3 * opix);
@@ -570,15 +571,14 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         }
     } else {
         // planar [-1,1] f32 -> three u8 planes -> interleaved RGB
-        static std::vector<uint8_t> s_plane;
-        s_plane.resize(3 * opix);
+        std::vector<uint8_t> plane(3 * opix);
         for (int c = 0; c < 3; ++c) {
-            quantise_to_u8(sr_rgb + (size_t)c * opix, s_plane.data() + (size_t)c * opix, opix);
+            quantise_to_u8(sr_rgb + (size_t)c * opix, plane.data() + (size_t)c * opix, opix);
         }
-        vImage_Buffer p0{s_plane.data(), (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)Ow};
-        vImage_Buffer p1{s_plane.data() + opix, (vImagePixelCount)Oh, (vImagePixelCount)Ow,
+        vImage_Buffer p0{plane.data(), (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)Ow};
+        vImage_Buffer p1{plane.data() + opix, (vImagePixelCount)Oh, (vImagePixelCount)Ow,
                          (size_t)Ow};
-        vImage_Buffer p2{s_plane.data() + 2 * opix, (vImagePixelCount)Oh,
+        vImage_Buffer p2{plane.data() + 2 * opix, (vImagePixelCount)Oh,
                          (vImagePixelCount)Ow, (size_t)Ow};
         if (vImageConvert_Planar8toRGB888(&p0, &p1, &p2, &dst_buf, kvImageNoFlags) !=
             kvImageNoError) {
