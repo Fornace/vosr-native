@@ -1,5 +1,9 @@
 #include "safetensors.h"
 #include "vosr_fail.h"
+
+#include <CommonCrypto/CommonDigest.h>
+
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -175,6 +179,31 @@ bool SafetensorsFile::load(const std::string& path, gpu::Device& dev) {
         tensors_[key] = std::move(tv);
     }
     return true;
+}
+
+std::string SafetensorsFile::mapped_sha256() const {
+    if (!mmap_ptr_ || mmap_ptr_ == MAP_FAILED || file_size_ == 0) return std::string();
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(mmap_ptr_);
+    size_t remaining = file_size_;
+    while (remaining > 0) {
+        // CC_LONG is 32 bits: hash in 1 GiB pieces so any file size is covered.
+        const size_t chunk = std::min(remaining, size_t(1) << 30);
+        CC_SHA256_Update(&ctx, p, (CC_LONG)chunk);
+        p += chunk;
+        remaining -= chunk;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(CC_SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char byte : digest) {
+        out.push_back(hex[byte >> 4]);
+        out.push_back(hex[byte & 0x0f]);
+    }
+    return out;
 }
 
 bool SafetensorsFile::has(const std::string& name) const {
