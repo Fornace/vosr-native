@@ -31,9 +31,7 @@ void usage(const char* argv0) {
             "      --metallib PATH       metallib (default build/vosr.metallib or ~/Models/vosr2-current/vosr.metallib)\n"
             "  -u, --upscale N           input upscale factor before restoration (default 1)\n"
             "      --tile-size N         DiT pixel tile size, 0 disables tiling (default 512)\n"
-            "      --tile-overlap N      DiT pixel tile overlap (default 32; 64 is the 96-tile 4K grid)\n"
             "      --vae-tile-size N     VAE pixel tile size, 0 disables tiling (default 512)\n"
-            "      --vae-tile-overlap N  VAE pixel tile overlap (default 32)\n"
             "      --batch-tiles N       tiles per DINOv2 / DiT batch (default 8)\n"
             "      --infer-steps N       flow matching steps (default 1)\n"
             "      --seed N              noise seed (default 42)\n"
@@ -75,12 +73,8 @@ int main(int argc, char** argv) {
                 opt.cfg.upscale = std::atoi(val(a.c_str()));
             } else if (a == "--tile-size") {
                 opt.cfg.tile_size = std::atoi(val(a.c_str()));
-            } else if (a == "--tile-overlap") {
-                opt.cfg.tile_overlap = std::atoi(val(a.c_str()));
             } else if (a == "--vae-tile-size") {
                 opt.cfg.vae_tile_size = std::atoi(val(a.c_str()));
-            } else if (a == "--vae-tile-overlap") {
-                opt.cfg.vae_tile_overlap = std::atoi(val(a.c_str()));
             } else if (a == "--batch-tiles") {
                 opt.cfg.batch_tiles = std::atoi(val(a.c_str()));
             } else if (a == "--infer-steps") {

@@ -22,13 +22,11 @@ enum { VOSR_OK = 0, VOSR_ERROR = 1, VOSR_BAD_ARGUMENT = 2 };
 
 // Recipe and geometry, normally loaded from the installed model's generation.json so the host
 // never invents settings. `upscale` scales the input before restoration: an HxW crop comes back
-// at (H*upscale)x(W*upscale).
+// at (H*upscale)x(W*upscale). Tile overlap is fixed by the producer (32 px DiT and VAE).
 typedef struct vosr_settings {
     int32_t upscale;
     int32_t tile_size; // the DiT kernels implement the 512 px tile only
-    int32_t tile_overlap;
     int32_t vae_tile_size;
-    int32_t vae_tile_overlap;
     int32_t batch_tiles;
     int32_t infer_steps;
     uint32_t seed;

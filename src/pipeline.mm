@@ -388,7 +388,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- DiT tile grid (latent space) ----
     const int lt_size = DIT_TILE_LATENT;
-    const int lt_overlap = std::max(1, std::min(cfg.tile_overlap / AE_FACTOR, lt_size - 1));
+    const int lt_overlap = std::max(1, std::min(TILE_OVERLAP_PX / AE_FACTOR, lt_size - 1));
     if (cfg.tile_size != 0 && cfg.tile_size != DIT_TILE_LATENT * AE_FACTOR) {
         fprintf(stderr,
                 "vosr: warning: --tile-size %d ignored, the DiT kernels implement the %d px "
@@ -430,7 +430,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     double t_stage = now_ms();
     std::vector<float> latent((size_t)LAT_CH * lh * lw, 0.0f);
     run_vae_encode_tiled(dev, weights, lq.data(), Ht, Wt, latent.data(), lh, lw,
-                         cfg.vae_tile_size, cfg.vae_tile_overlap);
+                         cfg.vae_tile_size);
     t.vae_encode_ms = now_ms() - t_stage;
     if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float)) ||
         !dump("lq_rgb.bin", lq.data(), lq.size(), sizeof(float)) ||
@@ -527,7 +527,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     }
     float* sr_rgb = cfg.wavelet_fix ? g_target->as<float>() : sr_host.data();
     run_vae_decode_tiled(dev, weights, z.data(), lh, lw, sr_rgb, Oh, Ow,
-                         cfg.vae_tile_size, cfg.vae_tile_overlap);
+                         cfg.vae_tile_size);
     t.vae_decode_ms = now_ms() - t_stage;
     if (!dump("vae_dec_rgb.bin", sr_rgb, 3 * opix, sizeof(float))) return 1;
 

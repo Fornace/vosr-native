@@ -102,12 +102,8 @@ int vosr_settings_from_generation_json(const char* path, vosr_settings* out, cha
         settings.upscale = 1;
         if (!integer_member(tiling, @"tile_size", @"tiling", 1, INT32_MAX, &settings.tile_size,
                             err, err_len) ||
-            !integer_member(tiling, @"tile_overlap", @"tiling", 0, INT32_MAX,
-                            &settings.tile_overlap, err, err_len) ||
             !integer_member(tiling, @"vae_tile_size", @"tiling", 0, INT32_MAX,
                             &settings.vae_tile_size, err, err_len) ||
-            !integer_member(tiling, @"vae_tile_overlap", @"tiling", 0, INT32_MAX,
-                            &settings.vae_tile_overlap, err, err_len) ||
             !integer_member(tiling, @"batch_tiles", @"tiling", 1, INT32_MAX, &settings.batch_tiles,
                             err, err_len) ||
             !integer_member(sampling, @"infer_steps", @"sampling", 1, INT32_MAX,
@@ -226,13 +222,8 @@ int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, 
                 s.tile_size);
         return VOSR_BAD_ARGUMENT;
     }
-    if (s.tile_overlap < 0) {
-        set_err(err, err_len, "tile_overlap %d must be nonnegative", s.tile_overlap);
-        return VOSR_BAD_ARGUMENT;
-    }
-    if (s.vae_tile_size < 0 || s.vae_tile_overlap < 0) {
-        set_err(err, err_len, "vae tiling must be nonnegative (0 = untiled), got tile %d overlap %d",
-                s.vae_tile_size, s.vae_tile_overlap);
+    if (s.vae_tile_size < 0) {
+        set_err(err, err_len, "vae_tile_size %d must be nonnegative (0 = untiled)", s.vae_tile_size);
         return VOSR_BAD_ARGUMENT;
     }
     if (s.infer_steps < 1 || s.batch_tiles < 1) {
@@ -256,9 +247,7 @@ int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, 
     vosr::VosrConfig cfg;
     cfg.upscale = s.upscale;
     cfg.tile_size = s.tile_size;
-    cfg.tile_overlap = s.tile_overlap;
     cfg.vae_tile_size = s.vae_tile_size;
-    cfg.vae_tile_overlap = s.vae_tile_overlap;
     cfg.batch_tiles = s.batch_tiles;
     cfg.infer_steps = s.infer_steps;
     cfg.seed = s.seed;

@@ -22,8 +22,7 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 - **512x512 single-tile under 100 ms**: **`98.8 ms` GPU stages (`111.1 ms` wall)** vs `~700 ms` PyTorch MPS (**~6.3x faster**), with **49.11 dB PSNR / 0.99819 SSIM / 0.110 CIEDE2000** against the FP32 reference (FP16 bundle achieves **69.51 dB PSNR / 0.99997 SSIM**).
 - **2K (`1024x1024 -> 2048x2048`, `-u 2`, 25 tiles)**: **`2.40 - 2.47 s` GPU stages (`2.54 - 2.59 s` wall)** vs `12.8 s` warm (`20.6 s` cold) PyTorch MPS (**5.0x faster than warm PyTorch, 8.1x faster than cold**).
 - **4K (`5056x3392 -> 5056x3392`, `-u 1`)**:
-  - **77-tile default (tile and VAE overlap 32)**: **`8.40 - 8.51 s` GPU stages (`8.94 - 8.97 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**5.2x to 6.3x faster**, `46.35 - 48.46 dB` PSNR vs 96 tiles).
-  - **96-tile grid (`--tile-overlap 64 --vae-tile-overlap 64`, the default before 2026-11-08)**: **`10.24 - 10.28 s` GPU stages (`10.69 - 10.84 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**4.3x to 5.3x faster**).
+  - **77 tiles (512 px tiles, fixed 32 px DiT and VAE overlap)**: **`8.40 - 8.51 s` GPU stages (`8.94 - 8.97 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**5.2x to 6.3x faster**; `46.35 - 48.46 dB` PSNR against the 96-tile grid this tiling replaced on 2026-11-08, `build/test_ref/tile_overlap_77_vs_96.json`).
 
 ---
 
@@ -60,9 +59,7 @@ git clone matchbox::github/Fornace/vosr-native ~/works/repos/vosr-native
 | --- | --- | --- |
 | `-u, --upscale` | 1 | input upscale factor before restoration |
 | `--tile-size` | 512 | DiT pixel tile (fixed at 512: the DiT shaders implement the 64 latent px training tile) |
-| `--tile-overlap` | 32 | DiT pixel tile overlap (77 tiles at 5056x3392; 64 gives the earlier 96-tile grid) |
 | `--vae-tile-size` | 512 | VAE pixel tile (0 = untiled) |
-| `--vae-tile-overlap` | 32 | VAE pixel tile overlap, honoured as given |
 | `--batch-tiles` | 8 | tiles per DINOv2 / DiT batch |
 | `--infer-steps` | 1 | flow matching steps |
 | `--seed` | 42 | noise seed (splitmix64 + Box-Muller) |
@@ -142,10 +139,8 @@ Measured against the FP32 reference pipeline on the same 512x512 input, seed 42 
 | 512x512, 1 tile | **0.099 s** | **0.111 s** | ~0.70 s | **~6.3x** | 1.96 GB | - |
 | 1024x1024 -> 2048x2048 (`dress.png`, `-u 2`) | **2.47 s** | **2.59 s** (3.10 s bench) | 12.8 s warm / 20.6 s cold | **4.94x** (4.13x bench) | 2.62 GB | 4.80 GB |
 | 1024x1024 -> 2048x2048 (`flyer.png`, `-u 2`) | **2.40 s** | **2.54 s** | 12.8 s warm / 20.6 s cold | **5.05x** | 2.62 GB | 4.80 GB |
-| 5056x3392 -> 5056x3392 (`top-label`, 96 tiles) | **10.28 s** | **10.84 s** (17.77 s bench) | 46.5 s | **4.29x** (2.62x bench) | 5.34 GB | 7.95 GB |
-| 5056x3392 -> 5056x3392 (`top-clean`, 96 tiles) | **10.24 s** | **10.69 s** (18.73 s bench) | 56.6 s | **5.29x** (3.02x bench) | 5.34 GB | 7.92 GB |
-| 5056x3392 -> 5056x3392 (`top-label`, 77 tiles `--tile-overlap 32`) | **8.40 s** | **8.94 s** | 46.5 s | **5.20x** | 5.34 GB | 7.95 GB |
-| 5056x3392 -> 5056x3392 (`top-clean`, 77 tiles `--tile-overlap 32`) | **8.51 s** | **8.97 s** | 56.6 s | **6.31x** | 5.34 GB | 7.92 GB |
+| 5056x3392 -> 5056x3392 (`top-label`, 77 tiles) | **8.40 s** | **8.94 s** | 46.5 s | **5.20x** | 5.34 GB | 7.95 GB |
+| 5056x3392 -> 5056x3392 (`top-clean`, 77 tiles) | **8.51 s** | **8.97 s** | 56.6 s | **6.31x** | 5.34 GB | 7.92 GB |
 
 Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 
@@ -154,8 +149,6 @@ Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 | 512, 1 tile | 218 | 4.1 | 17.2 | 9.5 | 45.1 | 26.5 | 0.5 | 7.7 | **98.8** | **111.1** |
 | 2048 dress (25 tiles) | 141 | 42.7 | 493.4 | 224.6 | 1018.6 | 723.9 | 9.5 | 73.0 | **2470.0** | **2594.8** |
 | 2048 flyer (25 tiles) | - | 23.1 | 463.5 | 206.0 | 1012.5 | 711.5 | 6.4 | 103.9 | **2400.0** | **2535.9** |
-| 5056 label (96 tiles) | 146 | 165.7 | 1821.3 | 836.5 | 4325.3 | 3264.8 | 35.3 | 350.4 | **10283.1** | **10836.5** |
-| 5056 clean (96 tiles) | - | 88.3 | 1796.6 | 792.1 | 4433.1 | 3186.1 | 28.3 | 328.0 | **10236.2** | **10689.5** |
 | 5056 label (77 tiles) | 147 | 145.6 | 1403.9 | 714.1 | 3738.6 | 2674.9 | 39.2 | 378.6 | **8570.7** | **9136.3** |
 | 5056 clean (77 tiles) | - | 78.1 | 1419.7 | 699.4 | 3703.5 | 2660.9 | 29.6 | 334.5 | **8513.1** | **8965.5** |
 

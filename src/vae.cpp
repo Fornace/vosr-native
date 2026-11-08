@@ -668,9 +668,9 @@ std::vector<int> make_tile_grid(int length, int tile, int overlap) {
     return pos;
 }
 
-void tile_params(int tile_size_px, int tile_overlap_px, int lh, int lw, int& lt, int& ov) {
+void tile_params(int tile_size_px, int lh, int lw, int& lt, int& ov) {
     lt = std::max(tile_size_px / AE_FACTOR, 1);
-    ov = std::max(tile_overlap_px / AE_FACTOR, 1);
+    ov = std::max(VAE_TILE_OVERLAP_PX / AE_FACTOR, 1);
     lt = std::min(lt, std::min(lh, lw));
     ov = std::min(ov, lt - 1);
 }
@@ -829,7 +829,7 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
 void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* lq_rgb, int H, int W,
                           float* out_latent, int lh, int lw,
-                          int vae_tile_size, int vae_tile_overlap) {
+                          int vae_tile_size) {
     if (H <= 0 || W <= 0) {
         vosr::fail("vae encode: invalid image %dx%d\n", W, H);
     }
@@ -848,7 +848,7 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     int lt = 0, ov = 0;
     const bool tiled = vae_tile_size > 0;
-    if (tiled) tile_params(vae_tile_size, vae_tile_overlap, lh_p, lw_p, lt, ov);
+    if (tiled) tile_params(vae_tile_size, lh_p, lw_p, lt, ov);
 
     std::vector<int> h_pos, w_pos;
     const bool single = !tiled || (lh_p <= lt && lw_p <= lt);
@@ -920,7 +920,7 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* sr_latent, int lh, int lw,
                           float* out_rgb, int H, int W,
-                          int vae_tile_size, int vae_tile_overlap) {
+                          int vae_tile_size) {
     const int out_h = lh * AE_FACTOR;
     const int out_w = lw * AE_FACTOR;
     if (H != out_h || W != out_w) {
@@ -930,7 +930,7 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     int lt = 0, ov = 0;
     const bool tiled = vae_tile_size > 0;
-    if (tiled) tile_params(vae_tile_size, vae_tile_overlap, lh, lw, lt, ov);
+    if (tiled) tile_params(vae_tile_size, lh, lw, lt, ov);
 
     std::vector<int> h_pos, w_pos;
     const bool single = !tiled || (lh <= lt && lw <= lt);

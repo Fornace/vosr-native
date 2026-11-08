@@ -104,12 +104,15 @@ struct KArgsVaeNormPad {
 // Workspace & Pipeline Context
 // ============================================================================
 
+// Tile overlap in pixels, DiT and VAE: 32 px (latent 4) gives 77 tiles at 5056x3392. It is the
+// only tiling; there is no setting for another overlap.
+constexpr int TILE_OVERLAP_PX = 32;
+constexpr int VAE_TILE_OVERLAP_PX = 32;
+
 struct VosrConfig {
     int upscale = 1;
     int tile_size = 512;       // pixel tile size for DiT (latent 64x64)
-    int tile_overlap = 32;     // pixel tile overlap for DiT (latent 4): 77 tiles at 5056x3392
     int vae_tile_size = 512;   // pixel tile size for VAE (0 = untiled; 512 keeps tiles in M5 Max SLC)
-    int vae_tile_overlap = 32;
     int batch_tiles = 8;       // number of tiles batched together in DINOv2 & DiT
     int infer_steps = 1;
     uint32_t seed = 42;
@@ -161,12 +164,12 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* lq_rgb, int H, int W,
                           float* out_latent, int lh, int lw,
-                          int vae_tile_size, int vae_tile_overlap);
+                          int vae_tile_size);
 
 void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* sr_latent, int lh, int lw,
                           float* out_rgb, int H, int W,
-                          int vae_tile_size, int vae_tile_overlap);
+                          int vae_tile_size);
 
 void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weights,
                                    const float* lq_rgb, int H, int W,

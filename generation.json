@@ -112,11 +112,9 @@
   },
   "tiling": {
     "tile_size": 512,
-    "tile_overlap": 32,
     "vae_tile_size": 512,
-    "vae_tile_overlap": 32,
     "batch_tiles": 8,
-    "note": "512x512 keeps VAE channel-last F16 planes inside M5 Max SLC; a 512x512 input fits in one tile. Overlap 32 gives 77 tiles at 5056x3392; overlap 64 (96 tiles) is the earlier default"
+    "note": "512 px tiles with a fixed 32 px DiT and VAE overlap (77 tiles at 5056x3392); 512x512 keeps VAE channel-last F16 planes inside M5 Max SLC, and a 512x512 input fits in one tile"
   },
   "postprocess": {
     "color_fix": "wavelet (5-level Haar dual-tree lifting low-frequency swap)",
