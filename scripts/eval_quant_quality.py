@@ -950,7 +950,6 @@ def write_manifest(models_root, quant, qpath, h256):
 
     generation = {
         "model": "vosr2-1.4b-onestep",
-        "weights_dir": w8_dir,
         "pipeline": ["vae.encode", "dinov2.blocks[0..17]", "layer_norm+mlp_ca",
                      "lightningdit(1 step)", "vae.decode"],
         "sampling": {
@@ -989,11 +988,10 @@ def write_manifest(models_root, quant, qpath, h256):
         "dino": {"arch": "vit_large patch14", "input": 448, "tokens": 1025,
                  "blocks": [0, 17], "hidden": 1024, "heads": 16, "head_dim": 64,
                  "layer_norm_eps": 1e-6},
-        "tiling": {"tile_size": 512, "tile_overlap": 64,
-                   "vae_tile_size": 512, "vae_tile_overlap": 64,
+        "tiling": {"tile_size": 512, "tile_overlap": 32,
+                   "vae_tile_size": 512, "vae_tile_overlap": 32,
                    "batch_tiles": 8,
-                   "fast_4k_preset": {"tile_overlap": 32, "vae_tile_overlap": 32},
-                   "note": "512x512 keeps VAE channel-last F16 planes inside M5 Max SLC; a 512x512 input fits in one tile"},
+                   "note": "512x512 keeps VAE channel-last F16 planes inside M5 Max SLC; a 512x512 input fits in one tile. Overlap 32 gives 77 tiles at 5056x3392; overlap 64 (96 tiles) is the earlier default"},
         "postprocess": {"color_fix": "wavelet (5-level Haar dual-tree lifting low-frequency swap)",
                         "clamp": "[-1, 1] after VAE decode, then *0.5+0.5 to [0,1]"},
         "quantization": {

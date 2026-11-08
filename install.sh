@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Build vosr-native and install the verified VOSR 2.0 1.4B weights from Cloudflare R2 CDN
-# into ~/Models/vosr2-w8a8/ and link ~/Models/vosr2-current/.
+# into ~/Models/vosr2-w8a8/, publish copies of the runtime and this checkout's generation.json
+# there, and link ~/Models/vosr2-current/.
 # Usage: ./install.sh [--fp16]
 set -euo pipefail
 
@@ -59,24 +60,48 @@ fetch_verified() {
   echo "verified $dst"
 }
 
+# Each published file is replaced by rename, so a running consumer never reads a partial file.
+publish() { cp "$1" "$2.partial" && mv -f "$2.partial" "$2"; }
+
 cd "$HERE"
 ./build.sh
 
 mkdir -p "$W8A8_DIR"
 fetch_verified "$R2_BASE/$W8A8_FILE" "$W8A8_DIR/$W8A8_FILE" "$W8A8_BYTES" "$W8A8_BLAKE3" "$W8A8_SHA256"
 curl -fsSL "$R2_BASE/MANIFEST.json" -o "$W8A8_DIR/MANIFEST.json"
-curl -fsSL "$R2_BASE/generation.json" -o "$W8A8_DIR/generation.json"
+# The recipe is the producer's, from this checkout (the R2 copy predates the 32 px tile overlap).
+publish "$HERE/generation.json" "$W8A8_DIR/generation.json"
 
 if [[ $WANT_FP16 -eq 1 ]]; then
   mkdir -p "$FP16_DIR"
   fetch_verified "$R2_BASE/$FP16_FILE" "$FP16_DIR/$FP16_FILE" "$FP16_BYTES" "$FP16_BLAKE3" "$FP16_SHA256"
 fi
 
-ln -sfn "$HERE/build/vosr-native" "$W8A8_DIR/vosr-native"
-ln -sfn "$HERE/build/vosr.metallib" "$W8A8_DIR/vosr.metallib"
-# In-process C ABI: the archive plus its Clang module map, so hosts link the installed reference.
-ln -sfn "$HERE/build/libvosr.a" "$W8A8_DIR/libvosr.a"
-ln -sfn "$HERE/ffi" "$W8A8_DIR/include"
+# Publish copies, never links into this checkout: a later rebuild or branch switch here must not
+# change what consumers of the installed reference run.
+publish "$HERE/build/vosr-native" "$W8A8_DIR/vosr-native"
+publish "$HERE/build/vosr.metallib" "$W8A8_DIR/vosr.metallib"
+# In-process C ABI: the archive plus its header and Clang module map, so hosts link the reference.
+publish "$HERE/build/libvosr.a" "$W8A8_DIR/libvosr.a"
+rm -rf "$W8A8_DIR/include.partial"; mkdir "$W8A8_DIR/include.partial"
+cp "$HERE"/ffi/module.modulemap "$HERE"/ffi/vosr_lib.h "$W8A8_DIR/include.partial/"
+rm -rf "$W8A8_DIR/include"; mv "$W8A8_DIR/include.partial" "$W8A8_DIR/include"
+# release.json: source revision and BLAKE3 of each published runtime file, hashed once here.
+if command -v b3sum >/dev/null 2>&1; then
+  commit=$(git -C "$HERE" rev-parse HEAD)
+  dirty=$([[ -n $(git -C "$HERE" status --porcelain -- src shaders tools ffi build.sh generation.json) ]] && echo 1 || echo 0)
+  (cd "$W8A8_DIR" && b3sum vosr-native vosr.metallib libvosr.a include/module.modulemap include/vosr_lib.h generation.json |
+    python3 -I -c 'import json, os, sys
+commit, dirty = sys.argv[1], sys.argv[2] == "1"
+files = []
+for line in sys.stdin:
+    digest, path = line.split(None, 1); path = path.strip()
+    files.append({"path": path, "bytes": os.path.getsize(path), "blake3": "blake3:" + digest})
+json.dump({"repository": "matchbox::github/Fornace/vosr-native", "commit": commit, "dirty": dirty,
+           "weights": "MANIFEST.json files.w8a8", "files": files}, sys.stdout, indent=2)
+print()' "$commit" "$dirty" > release.json.partial)
+  mv -f "$W8A8_DIR/release.json.partial" "$W8A8_DIR/release.json"
+fi
 ln -sfn "vosr2-w8a8" "$CURRENT"
 
 echo "installed $CURRENT -> vosr2-w8a8"

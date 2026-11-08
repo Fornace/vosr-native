@@ -8,8 +8,8 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 | --- | --- |
 | **Repository (local)** | `/Users/ffrappo/works/repos/vosr-native` (symlinked at `/Users/ffrappo/works/repos/product-photo/vosr-native`) |
 | **Repository (GitHub)** | `matchbox::github/Fornace/vosr-native` (`Fornace/vosr-native`, private) |
-| **Default model bundle (W8A8 ConvRot, 1.79 GB)** | `/Users/ffrappo/Models/vosr2-current/` -> `/Users/ffrappo/Models/vosr2-w8a8/vosr2_w8a8_convrot.safetensors` |
-| **FP16 model bundle (3.39 GB)** | `/Users/ffrappo/Models/vosr2-fp16/vosr2_fp16.safetensors` |
+| **Installed reference (W8A8 ConvRot, 1.79 GB)** | `/Users/ffrappo/Models/vosr2-current` -> `vosr2-w8a8/`: weights, `MANIFEST.json`, `generation.json`, and copies of `vosr-native`, `vosr.metallib`, `libvosr.a` and `include/` with their BLAKE3 in `release.json` |
+| **FP16 model bundle (3.39 GB)** | Not installed locally: Hetzner storage box `storagebox:workspace-cleanup/20261106-mac-space/Models/vosr2-fp16/` and R2 `vosr2-20261027/vosr2_fp16.safetensors`; `./install.sh --fp16` restores `~/Models/vosr2-fp16/` |
 | **Cloudflare R2 CDN (team weights)** | `s3://fornace-models/vosr2-20261027/` (`https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/vosr2-20261027/`) |
 | **Mac model registry** | `matchbox::github/Fornace/mac-models` (`./install.sh vosr2`) |
 | **4K product-photo native outputs** | `/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/` |
@@ -22,8 +22,8 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 - **512x512 single-tile under 100 ms**: **`98.8 ms` GPU stages (`111.1 ms` wall)** vs `~700 ms` PyTorch MPS (**~6.3x faster**), with **49.11 dB PSNR / 0.99819 SSIM / 0.110 CIEDE2000** against the FP32 reference (FP16 bundle achieves **69.51 dB PSNR / 0.99997 SSIM**).
 - **2K (`1024x1024 -> 2048x2048`, `-u 2`, 25 tiles)**: **`2.40 - 2.47 s` GPU stages (`2.54 - 2.59 s` wall)** vs `12.8 s` warm (`20.6 s` cold) PyTorch MPS (**5.0x faster than warm PyTorch, 8.1x faster than cold**).
 - **4K (`5056x3392 -> 5056x3392`, `-u 1`)**:
-  - **96-tile default (`--tile-overlap 64`)**: **`10.24 - 10.28 s` GPU stages (`10.69 - 10.84 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**4.3x to 5.3x faster**).
-  - **77-tile fast mode (`--tile-overlap 32 --vae-tile-overlap 32`)**: **`8.40 - 8.51 s` GPU stages (`8.94 - 8.97 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**5.2x to 6.3x faster**, `46.35 - 48.46 dB` PSNR vs 96 tiles).
+  - **77-tile default (tile and VAE overlap 32)**: **`8.40 - 8.51 s` GPU stages (`8.94 - 8.97 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**5.2x to 6.3x faster**, `46.35 - 48.46 dB` PSNR vs 96 tiles).
+  - **96-tile grid (`--tile-overlap 64 --vae-tile-overlap 64`, the default before 2026-11-08)**: **`10.24 - 10.28 s` GPU stages (`10.69 - 10.84 s` wall)** vs `46.5 - 56.6 s` PyTorch MPS (**4.3x to 5.3x faster**).
 
 ---
 
@@ -44,7 +44,8 @@ LQ image
 ## Install, Build and Run
 
 ```bash
-# One-command team setup (builds vosr-native + downloads 1.79 GB W8A8 weights from R2 CDN into ~/Models/vosr2-current):
+# One-command team setup: builds vosr-native, downloads the 1.79 GB W8A8 weights from R2 into ~/Models/vosr2-w8a8,
+# copies the runtime, header and generation.json there and links ~/Models/vosr2-current:
 git clone matchbox::github/Fornace/vosr-native ~/works/repos/vosr-native
 ~/works/repos/vosr-native/install.sh            # add --fp16 to also fetch the 3.39 GB FP16 weights
 
@@ -59,9 +60,9 @@ git clone matchbox::github/Fornace/vosr-native ~/works/repos/vosr-native
 | --- | --- | --- |
 | `-u, --upscale` | 1 | input upscale factor before restoration |
 | `--tile-size` | 512 | DiT pixel tile (fixed at 512: the DiT shaders implement the 64 latent px training tile) |
-| `--tile-overlap` | 64 | DiT pixel tile overlap (use 32 for 77-tile 4K fast mode) |
+| `--tile-overlap` | 32 | DiT pixel tile overlap (77 tiles at 5056x3392; 64 gives the earlier 96-tile grid) |
 | `--vae-tile-size` | 512 | VAE pixel tile (0 = untiled) |
-| `--vae-tile-overlap` | 64 | VAE pixel tile overlap, honoured as given (use 32 for 77-tile 4K fast mode) |
+| `--vae-tile-overlap` | 32 | VAE pixel tile overlap, honoured as given |
 | `--batch-tiles` | 8 | tiles per DINOv2 / DiT batch |
 | `--infer-steps` | 1 | flow matching steps |
 | `--seed` | 42 | noise seed (splitmix64 + Box-Muller) |
@@ -78,24 +79,8 @@ same pipeline instead of spawning the CLI:
 
 ```bash
 build/libvosr.a                      # built by build.sh next to vosr-native and vosr.metallib
-~/Models/vosr2-current/libvosr.a     # install.sh links the archive and include -> ffi
-~/Models/vosr2-current/include       # Clang module map: Swift `import CVosr`
-```
-
-The C ABI keeps one Metal device and one loaded weight file per session, reads the recipe from the
-installed `generation.json` (`vosr_settings_from_generation_json`), and restores raw RGB8 in and
-out. `vosr_upscale_rgb8` runs the identical geometry as the CLI, including the reflect pad and
-crop-back for crops below the 512 px DiT tile, and reports per-stage timings.
-
-### In-process library (`libvosr.a`, `src/vosr_lib.h`)
-
-Hosts that already hold pixels (a Swift/Objective-C app, an agent loop restoring crops) link the
-same pipeline instead of spawning the CLI:
-
-```bash
-build/libvosr.a                      # built by build.sh next to vosr-native and vosr.metallib
-~/Models/vosr2-current/libvosr.a     # install.sh links the archive and include -> ffi
-~/Models/vosr2-current/include       # Clang module map: Swift `import CVosr`
+~/Models/vosr2-current/libvosr.a     # install.sh copies the archive here
+~/Models/vosr2-current/include       # copied ffi/vosr_lib.h and module map: Swift `import CVosr`
 ```
 
 The C ABI keeps one Metal device and one loaded weight file per session, reads the recipe from the
@@ -189,9 +174,8 @@ Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 | `src/safetensors.cpp`, `src/safetensors.h` | zero-copy mmap reader for page-aligned packed weight files |
 | `src/vosr_model.h` | kernel argument structs, config, stage entry points |
 | `src/vosr_lib.h`, `src/vosr_lib.mm` | C ABI for in-process use: session lifetime, generation.json binding, RGB8 in/out |
-| `ffi/module.modulemap` | Clang module (`CVosr`) for Swift hosts, published by install.sh |
-| `src/vosr_lib.h`, `src/vosr_lib.mm` | C ABI for in-process use: session lifetime, generation.json binding, RGB8 in/out |
-| `ffi/module.modulemap` | Clang module (`CVosr`) for Swift hosts, published by install.sh |
+| `ffi/module.modulemap`, `ffi/vosr_lib.h` | Clang module (`CVosr`) and public header for Swift hosts, copied by install.sh |
+| `generation.json` | producer recipe (tiling, sampling, postprocess) that install.sh publishes beside the weights |
 | `shaders/vae_ops.metal` | VAE convs, norms, attention, upsample, tiling, resize, wavelet |
 | `shaders/dit_attn.metal` | patch embed, qkv prep, register-Q flash attention, DINOv2 kernels |
 | `shaders/convrot_gemm.metal` | branchless H256 quantize, fused norm/swiglu, swizzled tensor GEMMs |

@@ -1,0 +1,129 @@
+{
+  "model": "vosr2-1.4b-onestep",
+  "pipeline": [
+    "vae.encode",
+    "dinov2.blocks[0..17]",
+    "layer_norm+mlp_ca",
+    "lightningdit(1 step)",
+    "vae.decode",
+    "wavelet_color_fix"
+  ],
+  "sampling": {
+    "infer_steps": 1,
+    "schedule": "linear",
+    "t": [
+      1.0,
+      0.0
+    ],
+    "t_embedding_value": 1.0,
+    "auxiliary_time_cond": false,
+    "cfg": "none (distilled one-step)",
+    "seed": 42,
+    "update": "z <- z - (t_cur - t_next) * u  =>  z - u"
+  },
+  "preprocess": {
+    "lq_range": "[-1, 1] after /255*2-1",
+    "dino_size": 448,
+    "dino_resize": "bicubic, clip to [0,1]",
+    "imagenet_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "imagenet_std": [
+      0.229,
+      0.224,
+      0.225
+    ],
+    "dino_normalized_input": "(lq*0.5+0.5) -> bicubic 448 -> clip -> (x-mean)/std"
+  },
+  "vae": {
+    "scale_factor": 8,
+    "latents_mean": [
+      -0.7571,
+      -0.7089,
+      -0.9113,
+      0.1075,
+      -0.1745,
+      0.9653,
+      -0.1517,
+      1.5508,
+      0.4134,
+      -0.0715,
+      0.5517,
+      -0.3632,
+      -0.1922,
+      -0.9497,
+      0.2503,
+      -0.2921
+    ],
+    "latents_std": [
+      2.8184,
+      1.4541,
+      2.3275,
+      2.6558,
+      1.2196,
+      1.7708,
+      2.6052,
+      2.0743,
+      3.2687,
+      2.1526,
+      2.8652,
+      1.5579,
+      1.6382,
+      1.1253,
+      2.8251,
+      1.916
+    ],
+    "encode": "(z - mean) / std   (folded into encoder.conv_out)",
+    "decode": "z * std + mean     (folded into post_quant_conv)",
+    "posterior": "latent_dist.mode()"
+  },
+  "dit": {
+    "in_channels": 32,
+    "out_channels": 16,
+    "patch_size": 2,
+    "hidden_size": 1536,
+    "depth": 36,
+    "num_heads": 24,
+    "head_dim": 64,
+    "mlp_ratio": 4,
+    "swiglu": true,
+    "qk_norm": "rmsnorm",
+    "rope_theta": 10000,
+    "rope_seq_len": 32,
+    "norm": "rmsnorm",
+    "norm_eps": 1e-06,
+    "tokens": 1024,
+    "latent": "64x64 for a 512x512 input"
+  },
+  "dino": {
+    "arch": "vit_large patch14",
+    "input": 448,
+    "tokens": 1025,
+    "blocks": [
+      0,
+      17
+    ],
+    "hidden": 1024,
+    "heads": 16,
+    "head_dim": 64,
+    "layer_norm_eps": 1e-06
+  },
+  "tiling": {
+    "tile_size": 512,
+    "tile_overlap": 32,
+    "vae_tile_size": 512,
+    "vae_tile_overlap": 32,
+    "batch_tiles": 8,
+    "note": "512x512 keeps VAE channel-last F16 planes inside M5 Max SLC; a 512x512 input fits in one tile. Overlap 32 gives 77 tiles at 5056x3392; overlap 64 (96 tiles) is the earlier default"
+  },
+  "postprocess": {
+    "color_fix": "wavelet (5-level Haar dual-tree lifting low-frequency swap)",
+    "clamp": "[-1, 1] after VAE decode, then *0.5+0.5 to [0,1]"
+  },
+  "quantization": {
+    "w8a8": "ConvRot H256 INT8 weights + dynamic H256 INT8 activations",
+    "fp16": "F16 weights, FP32 bias and accumulation"
+  }
+}

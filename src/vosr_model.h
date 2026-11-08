@@ -107,9 +107,9 @@ struct KArgsVaeNormPad {
 struct VosrConfig {
     int upscale = 1;
     int tile_size = 512;       // pixel tile size for DiT (latent 64x64)
-    int tile_overlap = 64;     // pixel tile overlap for DiT (latent 8)
+    int tile_overlap = 32;     // pixel tile overlap for DiT (latent 4): 77 tiles at 5056x3392
     int vae_tile_size = 512;   // pixel tile size for VAE (0 = untiled; 512 keeps tiles in M5 Max SLC)
-    int vae_tile_overlap = 64;
+    int vae_tile_overlap = 32;
     int batch_tiles = 8;       // number of tiles batched together in DINOv2 & DiT
     int infer_steps = 1;
     uint32_t seed = 42;
