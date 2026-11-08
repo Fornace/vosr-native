@@ -61,10 +61,10 @@ void vosr_session_close(vosr_session* session);
 // The Metal device the session runs on (borrowed, valid until close).
 const char* vosr_device_name(const vosr_session* session);
 
-// SHA-256 of the weights this session mapped, computed once at open from those exact bytes.
-// Empty until a session is open. Comparing it with a manifest's declared digest is the caller's
-// job; the producer only reports what it loaded.
-const char* vosr_session_weights_sha256(const vosr_session* session);
+// Byte size of the weights file this session mapped; 0 until a session is open. Nothing is
+// hashed at runtime: the caller compares this with its manifest's declared size, and content
+// digests are checked once, by the installer, after a download.
+int64_t vosr_session_weights_bytes(const vosr_session* session);
 
 // Restores one RGB8 image. `stride` is the input row stride in bytes (>= width*3); output is
 // tightly packed, (height*upscale) rows of (width*upscale) RGB pixels, released with

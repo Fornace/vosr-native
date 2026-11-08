@@ -23,7 +23,6 @@ struct vosr_session {
     vosr::gpu::Device dev;
     vosr::SafetensorsFile weights;
     std::string device_name;
-    std::string weights_sha256; // of the mapped bytes, computed once at open
 };
 
 namespace {
@@ -171,10 +170,8 @@ int vosr_session_open(const char* weights_path, const char* metallib_path,
         return VOSR_ERROR;
     }
     s->device_name = s->dev.device_name();
-    // One hash of the mapped weights per session: the digest that identity reports.
-    s->weights_sha256 = s->weights.mapped_sha256();
-    fprintf(stderr, "vosr_lib: %s, weights %.1f MiB sha256 %s\n", s->device_name.c_str(),
-            (double)s->weights.file_bytes() / (1024.0 * 1024.0), s->weights_sha256.c_str());
+    fprintf(stderr, "vosr_lib: %s, weights %.1f MiB\n", s->device_name.c_str(),
+            (double)s->weights.file_bytes() / (1024.0 * 1024.0));
     *out_session = s;
     return VOSR_OK;
 }
@@ -185,8 +182,8 @@ const char* vosr_device_name(const vosr_session* session) {
     return session ? session->device_name.c_str() : "";
 }
 
-const char* vosr_session_weights_sha256(const vosr_session* session) {
-    return session ? session->weights_sha256.c_str() : "";
+int64_t vosr_session_weights_bytes(const vosr_session* session) {
+    return session ? (int64_t)session->weights.file_bytes() : 0;
 }
 
 int vosr_upscale_rgb8(vosr_session* session, const uint8_t* rgb, int32_t width, int32_t height,

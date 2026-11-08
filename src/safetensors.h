@@ -45,7 +45,6 @@ public:
     // SHA-256 of the bytes this file has mapped and wrapped for the GPU, computed on demand.
     // Empty string when nothing is mapped. This is the identity a session can report: the same
     // bytes it reads weights from, not a second read of the path.
-    std::string mapped_sha256() const;
 
 private:
     int fd_ = -1;
