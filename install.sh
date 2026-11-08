@@ -52,7 +52,8 @@ fetch_verified() {
     rm -f "$dst"
   fi
   echo "downloading $url -> $dst ..."
-  caffeinate -i curl -fL --retry 5 -C - -o "$dst" "$url"
+  # A stalled transfer (under 1 kB/s for 60 s) is aborted and retried, resuming the partial file.
+  caffeinate -i curl -fL --retry 5 --speed-limit 1024 --speed-time 60 -C - -o "$dst" "$url"
   if ! verify_file "$dst" "$exp_bytes" "$b3" "$sha"; then
     echo "digest mismatch for $dst" >&2
     exit 1
@@ -69,7 +70,7 @@ cd "$HERE"
 mkdir -p "$W8A8_DIR"
 fetch_verified "$R2_BASE/$W8A8_FILE" "$W8A8_DIR/$W8A8_FILE" "$W8A8_BYTES" "$W8A8_BLAKE3" "$W8A8_SHA256"
 curl -fsSL "$R2_BASE/MANIFEST.json" -o "$W8A8_DIR/MANIFEST.json"
-# The recipe is the producer's, from this checkout (the R2 copy predates the 32 px tile overlap).
+# The recipe is the producer's generation.json from this checkout (R2 carries the same card).
 publish "$HERE/generation.json" "$W8A8_DIR/generation.json"
 
 if [[ $WANT_FP16 -eq 1 ]]; then
