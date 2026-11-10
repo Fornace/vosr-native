@@ -11,7 +11,7 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 | **Installed reference (W8A8 ConvRot, 1.79 GB)** | `/Users/ffrappo/Models/vosr2-current` -> `vosr2-w8a8/`: weights, `MANIFEST.json`, `generation.json`, and copies of `vosr-native`, `vosr.metallib`, `libvosr.a` and `include/` with their BLAKE3 in `release.json` |
 | **FP16 model bundle (3.39 GB)** | Not installed locally: Hetzner storage box `storagebox:workspace-cleanup/20261106-mac-space/Models/vosr2-fp16/` and R2 `vosr2-20261027/vosr2_fp16.safetensors`; `./install.sh --fp16` restores `~/Models/vosr2-fp16/` |
 | **Cloudflare R2 CDN (team weights)** | `s3://fornace-models/vosr2-20261027/` (`https://pub-06296f388be24ad49bd4b3555598523b.r2.dev/vosr2-20261027/`) |
-| **Mac model registry** | `matchbox::github/Fornace/mac-models` (`./install.sh vosr2`) |
+| **Mac model registry** | `matchbox::github/Fornace/fornace-models` (`./install.sh vosr2`) |
 | **4K product-photo native outputs** | `/Users/ffrappo/works/artifacts/product-photo/filetto-attempt-10-vosr2-native/` |
 | **Upstream Python reference** | `/Users/ffrappo/works/reference/VOSR/` |
 
