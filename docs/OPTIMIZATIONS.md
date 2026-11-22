@@ -296,7 +296,38 @@ smaller than the 49.11 dB the INT8 pack itself trades against FP32. `vae_enc_lat
 `max 9.7e-5`, `mean 2.5e-6` (4.7e-5 relative), which is the direct, model-level statement of the
 change.
 
-### 6.2 Audited and not pursued
+### 6.2 Multi-tile batching of the VAE stages: measured, not built
+
+The DiT runs 8 tiles per pass while the VAE encoder and decoder run one tile at a time, which is the
+obvious place to look for the same batching win. It is not there, and the reason is measured rather
+than argued. `kernel_vae_conv2d_tensor_3x3_96x64` at the `64x64` latent shape (the only VAE stage
+whose grid is small: 256 threadgroups of 128 threads, `IC = OC = 384`) scales as:
+
+| threadgroups | work | measured | per tile |
+|---:|---|---:|---:|
+| 64 x 4 (one tile) | 1 tile | 0.3401 ms | 0.3401 |
+| 128 x 4 (one tile, `TN = 32`) | 1 tile | 0.3595 ms | 0.3595 |
+| 256 x 4 (four tiles) | 4 tiles | 1.1845 ms | 0.2961 |
+| 512 x 4 (four tiles, `TN = 32`) | 4 tiles | 1.3846 ms | 0.3462 |
+| 4096 x 1 (`512x512`, `IC = 96`) | 1 tile | 1.1940 ms | |
+| 8192 x 1 (`512x512`, `IC = 96`, `TN = 32`) | 1 tile | 1.2743 ms | |
+
+So four tiles per dispatch is **1.15x** on that shape, and nothing else in the VAE changes: the
+`128x128` conv already launches 1024 threadgroups (12.8 waves), the `256x256` and `512x512` ones
+2048 to 4096, and splitting the work into smaller spatial tiles to fill the last wave instead
+(`TN = 32`) is 5 to 17 % *slower* because the per-threadgroup efficiency loss is larger than the
+tail. The `64x64` group is 10 conv calls in the decoder and 9 in the encoder, 408 ms of the 4K
+pipeline (5.5 %), so batching it four tiles deep would save 56 ms, **0.75 % end to end**.
+
+That is the whole prize, and it costs a restructure of a path that streams a 16K canvas: the four
+scratch planes and the nine kernels between `down_blocks.9` and `conv_out` (and their decoder twins)
+would each have to address a per-tile plane. It is buildable without an ABI change (the per-tile
+strides follow from `OH*OW*OC` and `PH*PW*IC`, so `threadgroup_position_in_grid.z` can be the tile
+index exactly as `kernel_vae_mid_attn` now uses it for the split) but it is not built, because 0.75 %
+does not buy a change to the streaming decoder. The same arithmetic says the `128x128` stage would
+gain 1.5 %, which is inside the tail it already has.
+
+### 6.3 Audited and not pursued
 
 * **Command-buffer bubbles.** After 5.1/5.2 the pipeline is GPU-bound: at 8K the accounting shows
   27950 ms of GPU execution against 297 ms of host work and 132 ms of driver submission, i.e.
@@ -314,6 +345,20 @@ change.
 * **`128x128` GEMM, tail-aware swizzle, `BK=64/128` flash attention, `128x64` tensor conv, vImage
   and vDSP bounces** remain rejected as documented earlier in this file; the measured rates above
   are the hardware-bound verification that those shapes are not the constraint.
+* **Every remaining kernel above 1 % of GPU time at 4K**, after 6.1, audited against what could
+  still be removed, fused or retuned (4K `VOSR_PROFILE=all` sum, 7540 ms of stage wall):
+  `mul_mm_i8_convrot_*` 2293 ms (30.4 %) is at 96.3 TF/s against a 121-124 TOPS bare peak and above
+  the 89 TF/s a free-standing `qkv` GEMM measures; `vae_conv2d_tensor_3x3_96x64` 2898 ms (38.4 %) is
+  at 42-50 TF/s against a 48-56 TF/s measured shape ceiling; `flash_attn_nax_d64` 905 ms (12.0 %) is
+  at 52.3 TF/s of 61. The rest is either small or already at a wall: the DiT row kernels 473 ms
+  (6.3 %) run at 542 GB/s on a 546 GB/s part so they can only be *removed*, which needs the packed
+  `w12` rows re-interleaved in the checkpoint (a model re-pack, not a kernel change, and bit exact
+  if it were done); `kernel_vae_norm_pad_cl_f16_96` 170 ms (2.3 %) is at 541-558 GB/s, i.e. DRAM
+  bound, and removing it means folding the RMSNorm2D reduction into the producing conv's epilogue,
+  which changes its reduction tree; `vae_mid_attn` 362 ms is done in 6.1. The elementwise tail is
+  now 1.6 % in total (`poly2` 22 ms, `up2x` 25 ms, `norm_pad` 192/384 47 ms, the 1x1 convs 43 ms,
+  `tile_accumulate`/`tile_normalize` 3 ms), and each of those is a single pass over a plane at
+  500 GB/s or a tensor op whose fusion target is the kernel that already runs at the DRAM floor.
 
 ---
 
@@ -324,4 +369,5 @@ change.
 3. **Larger FlashAttention tiles (`BK = 64/128`, `BQ = 128`)**: Measured 4.4% slower due to register pressure from larger score/probability fragments.
 4. **3x3 Tensor Conv `128x64` vs `96x64` and Grid Swizzling**: `96x64` beats `128x64` on every VAE shape (including `OC = 384` where both divide evenly), and spatial/channel grid swizzling on `conv2d_tensor_3x3` measured neutral (0.97-1.00x) because the kernel is tensor-pipe bound, not input-cache bound.
 5. **`vImage` + `vDSP` for `u8 <-> f32` image load**: Measured 2.8x slower than the single-pass vectorized loop (`12.9 vs 4.6 ms` at 4K) due to multiple streaming passes.
-6. **Mid-attention threadgroup shapes on the way to 6.1** (isolated bench, ratios within one process): 512 threads with a 64-query tile is 1.37x slower than the shipped shape (`3.287` vs `2.398` ms at `BK = 64`), because a second simdgroup-scope resident threadgroup hides more stall than the wider group removes; 16 queries on 128 threads (2x the threadgroups, half the work each) is 1.58x slower; `BK = 32` is 1.58x slower; `BK = 192` and `BK = 256` do not build (an F32 score tile plus an F16 P tile exceeds the 32 KB threadgroup limit, `MTLDevice.maxThreadgroupMemoryLength` is 32768 on this part); a 16-way split is 1.14x slower than 8-way.
+6. **`TN = 32` tensor conv for the small latent stages** (isolated bench): 1.06x *slower* at the `64x64` latent shape (`0.3595` vs `0.3401` ms), 1.17x slower at 4x the work and 1.07x slower on `512x512`, because the per-threadgroup efficiency loss from halving the spatial tile is larger than the last-wave tail it removes. `96x64` stays the shape for every VAE conv.
+7. **Mid-attention threadgroup shapes on the way to 6.1** (isolated bench, ratios within one process): 512 threads with a 64-query tile is 1.37x slower than the shipped shape (`3.287` vs `2.398` ms at `BK = 64`), because a second simdgroup-scope resident threadgroup hides more stall than the wider group removes; 16 queries on 128 threads (2x the threadgroups, half the work each) is 1.58x slower; `BK = 32` is 1.58x slower; `BK = 192` and `BK = 256` do not build (an F32 score tile plus an F16 P tile exceeds the 32 KB threadgroup limit, `MTLDevice.maxThreadgroupMemoryLength` is 32768 on this part); a 16-way split is 1.14x slower than 8-way.
