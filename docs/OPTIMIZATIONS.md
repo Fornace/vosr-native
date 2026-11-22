@@ -212,9 +212,14 @@ family is at or above the best measured single-GEMM rate, and attention is at 86
 tensor ceiling. Three items are still visibly below their ceiling and are the next kernel work:
 
 1. **`vae_mid_attn` at 12.5 TF/s** (167 ms in decode, 195 ms in encode; 7.9 / 12.4 % of their
-   stages). 25.8 GFLOP per tile in 2.1 ms. The kernel launches `ceil(4096/32) = 128` threadgroups
-   of 256 threads, which is 3.2 waves on 40 cores, so it is occupancy-limited: split-KV with an
-   FP32 LSE merge, or 2x more query tiles, is the shape of the fix.
+   stages): 25.8 GFLOP per tile (`4 * 4096^2 * 384`) in 2.07 ms, against 52 TF/s for the DiT's
+   flash attention on the same tensor units. Two challenges are already recorded in the kernel's
+   own comment and both lost: an F16 score tile (halving the threadgroup footprint) is 4 % slower,
+   and a 2x larger query tile that halves the K/V re-read is slower still. The kernel launches
+   `ceil(4096/32) = 128` threadgroups of 256 threads, i.e. 3.2 waves on 40 cores, so the untested
+   hypothesis is the other direction: **split-KV with an FP32 LSE merge**, which raises the
+   threadgroup count and shortens each threadgroup rather than lengthening it. Worth ~1.5 % of
+   end-to-end time if it reaches 40 TF/s, which is why it was not forced through here.
 2. **The DiT row kernels** (473 ms, 14.4 % of the stage) are at 542 GB/s on a 546 GB/s part, so
    they can only be removed, not tuned: `swiglu_quantize` would fold into the `w12` GEMM epilogue
    if the packed `w12` rows were interleaved as `[g0..g63, u0..u63, ...]` so a 64x128 tile holds
