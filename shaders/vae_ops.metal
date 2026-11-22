@@ -876,11 +876,20 @@ struct KArgsTileNorm {
     int pad0;
 };
 
-struct KArgsWavelet {
+// Band (strip) wavelet: `H` and `plane` are the *whole canvas*, so reflect101 in y and the
+// per-channel plane stride are those of the full image while only [y0, y0+ny) rows are produced
+// and only [y0-R, y0+ny+R) blurred rows are staged. `tmp` is [C][tmp_rows][W].
+struct KArgsWaveletBand {
     int C;
-    int H;
-    int W;
-    int pad0;
+    int H;         // canvas height (reflect101 in y)
+    int W;         // canvas width
+    int plane;     // canvas plane stride = H * W
+    int tmp_rows;  // rows in the staged blurred buffer
+    int tmp_y0;    // canvas row of tmp row 0
+    int y0;        // first canvas row this dispatch produces
+    int ny;        // rows produced by this dispatch
+    int dst_w;     // destination raster width (the cropped output)
+    int dst_h;     // destination raster height
 };
 
 constant int kWaveletRadius = 15;
@@ -1063,15 +1072,31 @@ static inline int reflect101(int i, int n) {
     return j < n ? j : period - j;
 }
 
+// Which grid row of the staged band one threadgroup covers, and the canvas row it reads.
+static inline bool wavelet_band_row(constant KArgsWaveletBand & p, uint gid, int * tmp_row,
+                                   int * canvas_row) {
+    const int r = int(gid);
+    if (r >= p.ny) return false;
+    const int y = p.y0 + r;
+    // Only rows inside the canvas and inside the staged window are produced.
+    if (y < 0 || y >= p.H) return false;
+    *canvas_row = y;
+    *tmp_row = r;
+    return true;
+}
+
 // Horizontal separable Gaussian (sigma = 5, radius 15, reflect boundary) of both images.
-kernel void kernel_wavelet_blur_h(
-        constant KArgsWavelet & p [[buffer(0)]],
-        device const float * target_rgb [[buffer(1)]],
+kernel void kernel_wavelet_blur_h_band(
+        constant KArgsWaveletBand & p [[buffer(0)]],
+        device const uchar * target_u8 [[buffer(1)]],
         device const float * source_rgb [[buffer(2)]],
         device float * tmp_target [[buffer(3)]],
         device float * tmp_source [[buffer(4)]],
+        device const float * grid_lut [[buffer(5)]],
         uint gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
+    int trow = 0, y = 0;
+    if (!wavelet_band_row(p, gid, &trow, &y)) return;
     constexpr int R = kWaveletRadius;
     threadgroup float wts[2 * R + 1];
     threadgroup float wsum_tg = 0.0f;
@@ -1099,17 +1124,19 @@ kernel void kernel_wavelet_blur_h(
     threadgroup float s_t[STAGE];
     threadgroup float s_s[STAGE];
 
-    const int y = int(gid);
-    const ulong plane = ulong(p.H) * p.W;
+    const ulong plane = ulong(p.plane);
     const ulong off = ulong(y) * p.W;
+    const ulong tplane = ulong(p.tmp_rows) * p.W;
     for (int x0 = 0; x0 < p.W; x0 += CHUNK) {
         const int x = x0 + int(tid);
         for (int c = 0; c < p.C; ++c) {
             const ulong cplane = ulong(c) * plane + off;
             for (int i = int(tid); i < STAGE; i += CHUNK) {
-                const ulong idx = cplane + ulong(reflect101(x0 - R + i, p.W));
-                s_t[i] = target_rgb[idx];
-                s_s[i] = source_rgb[idx];
+                const ulong col = ulong(reflect101(x0 - R + i, p.W));
+                // the decoded target is the quantised 8 bit grid; grid_lut[k] is the host's exact
+                // float32 k/255, so this is the same float the previous f32 grid held.
+                s_t[i] = grid_lut[target_u8[cplane + col]];
+                s_s[i] = source_rgb[cplane + col];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (x < p.W) {
@@ -1121,7 +1148,7 @@ kernel void kernel_wavelet_blur_h(
                     at_ += w * s_t[col + k];
                     as_ += w * s_s[col + k];
                 }
-                const ulong o = cplane + ulong(x);
+                const ulong o = ulong(c) * tplane + ulong(trow) * p.W + ulong(x);
                 tmp_target[o] = at_ * norm;
                 tmp_source[o] = as_ * norm;
             }
@@ -1130,16 +1157,19 @@ kernel void kernel_wavelet_blur_h(
     }
 }
 
-// Vertical Gaussian of both blurred images, wavelet combine, F32 and interleaved RGBA8 outputs.
-kernel void kernel_wavelet_blur_v_combine(
-        constant KArgsWavelet & p [[buffer(0)]],
+// Vertical Gaussian of both blurred images, wavelet combine of the quantised u8 grid against the
+// source low pass, written straight out as interleaved RGB8.
+kernel void kernel_wavelet_blur_v_combine_band(
+        constant KArgsWaveletBand & p [[buffer(0)]],
         device const float * tmp_target [[buffer(1)]],
         device const float * tmp_source [[buffer(2)]],
-        device const float * target_rgb [[buffer(3)]],
-        device float * out_rgb_f32 [[buffer(4)]],
-        device uchar4 * out_rgba_u8 [[buffer(5)]],
+        device const uchar * target_u8 [[buffer(3)]],
+        device const float * grid_lut [[buffer(4)]],
+        device uchar * out_rgb_u8 [[buffer(5)]],
         uint gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
+    int trow = 0, y = 0;
+    if (!wavelet_band_row(p, gid, &trow, &y)) return;
     constexpr int R = kWaveletRadius;
     threadgroup float wts[2 * R + 1];
     threadgroup float wsum_tg = 0.0f;
@@ -1160,36 +1190,73 @@ kernel void kernel_wavelet_blur_v_combine(
     FOR_UNROLL (int i = 0; i < 2 * R + 1; ++i) wl[i] = wts[i];
 
     // The vertical taps depend only on the row: resolve the reflect-101 source rows once, then
-    // run the 31-tap filter fully unrolled over both images.
-    const int y = int(gid);
-    const ulong plane = ulong(p.H) * p.W;
+    // run the 31-tap filter fully unrolled over both images. `yr` is a canvas row; the staged
+    // band starts at y0, so the tmp row is yr - y0.
+    const ulong plane = ulong(p.plane);
     const ulong W = ulong(p.W);
-    int yr[2 * R + 1];
-    FOR_UNROLL (int k = -R; k <= R; ++k) yr[k + R] = reflect101(y + k, p.H);
-    const int nc = min(p.C, 3);
-    for (int x = int(tid); x < p.W; x += 256) {
-        uchar4 px = uchar4(0, 0, 0, 255);
-        for (int c = 0; c < nc; ++c) {
-            const ulong cbase = ulong(c) * plane + ulong(x);
+    const ulong tplane = ulong(p.tmp_rows) * p.W;
+    int tr[2 * R + 1];
+    FOR_UNROLL (int k = -R; k <= R; ++k) tr[k + R] = reflect101(y + k, p.H) - p.tmp_y0;
+    // The cropped destination raster is written directly: rows or columns outside it are skipped.
+    if (y >= p.dst_h) return;
+    const int nx = min(p.W, p.dst_w);
+    for (int x = int(tid); x < nx; x += 256) {
+        device uchar * o = out_rgb_u8 + (ulong(y) * ulong(p.dst_w) + ulong(x)) * 3ul;
+        for (int c = 0; c < 3; ++c) {
+            const ulong tbase = ulong(c) * tplane + ulong(x);
             float at_ = 0.0f;
             float as_ = 0.0f;
             FOR_UNROLL (int k = -R; k <= R; ++k) {
-                const ulong idx = cbase + ulong(yr[k + R]) * W;
+                const ulong idx = tbase + ulong(tr[k + R]) * W;
                 const float w = wl[k + R];
                 at_ += w * tmp_target[idx];
                 as_ += w * tmp_source[idx];
             }
             const float target_low = at_ * norm;
             const float source_low = as_ * norm;
-            const ulong o = ulong(c) * plane + ulong(y) * p.W + x;
-            const float res = clamp(source_low + (target_rgb[o] - target_low), 0.0f, 1.0f);
-            out_rgb_f32[o] = res;
-            px[c] = uchar(rint(res * 255.0f));
+            // target_u8 holds round(clip((v+1)/2, 0, 1) * 255); grid_lut[k] is the host's exact
+            // float32 k/255, so this reproduces the previous f32 grid bit for bit.
+            const uchar k8 = target_u8[ulong(c) * plane + ulong(y) * p.W + x];
+            const float res = clamp(source_low + (grid_lut[k8] - target_low), 0.0f, 1.0f);
+            o[c] = uchar(rint(res * 255.0f));
         }
-        out_rgba_u8[ulong(y) * p.W + x] = px;
     }
 }
 
+// One normalised decoder band [3][ny][W] F32 in [-1,1] -> the quantised canvas grid
+// round(clip((v+1)/2, 0, 1) * 255), [3][H][W] U8 at rows [y0, y0+ny). The wavelet colour fix
+// blends against this 8 bit grid, so it is the only form of the decoded image that has to stay
+// resident: 3 bytes per pixel instead of 12.
+struct KArgsBandQuant {
+    int C;
+    int H;
+    int W;
+    int ny;
+    int y0;
+    int band_h;
+    int pad0;
+    int pad1;
+};
+
+kernel void kernel_vae_band_quantise(
+        constant KArgsBandQuant & p [[buffer(0)]],
+        device const float * band [[buffer(1)]],
+        device uchar * dst [[buffer(2)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const int c = int(tgpig.z);
+    const int r = int(tgpig.y);
+    if (c >= p.C || r >= p.ny) return;
+    const int y = p.y0 + r;
+    if (y >= p.H) return;
+    device const float * srow = band + (ulong(c) * p.band_h + ulong(r)) * p.W;
+    device uchar * drow = dst + ulong(c) * ulong(p.H) * p.W + ulong(y) * p.W;
+    const int x = int(tgpig.x) * 256 + int(tid);
+    if (x < p.W) {
+        const float v = clamp((srow[x] + 1.0f) * 0.5f, 0.0f, 1.0f);
+        drow[x] = uchar(round(v * 255.0f));
+    }
+}
 // ---------------------------------------------------------------------------------------------
 // Explicit instantiations (templates only emit symbols through host_name declarations).
 // ---------------------------------------------------------------------------------------------

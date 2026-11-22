@@ -166,10 +166,15 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           float* out_latent, int lh, int lw,
                           int vae_tile_size);
 
+// The decoder never materialises the restored canvas. It walks the tile grid one row of tiles at
+// a time, normalises that row's overlap-weighted accumulation into a band and hands the rows that
+// no later tile can touch to `sink` as planar f32 [3][ny][W] in [-1,1] (GPU memory, row stride
+// `band_rows`, valid only for the duration of the call).  `ctx` is the caller's own state.
+typedef void (*VaeBandSink)(void* ctx, int y0, int ny, int band_rows, const float* band);
+
 void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* sr_latent, int lh, int lw,
-                          float* out_rgb, int H, int W,
-                          int vae_tile_size);
+                          int H, int W, int vae_tile_size, VaeBandSink sink, void* sink_ctx);
 
 void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weights,
                                    const float* lq_rgb, int H, int W,

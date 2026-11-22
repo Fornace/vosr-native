@@ -111,27 +111,50 @@ struct KArgsImageResize {
     int32_t pil_mode;
 };
 
-struct KArgsWavelet {
+struct KArgsWaveletBand {
+    int32_t C;
+    int32_t H;         // canvas height (reflect101 in y)
+    int32_t W;         // canvas width
+    int32_t plane;     // canvas plane stride = H * W
+    int32_t tmp_rows;  // rows in the staged blurred buffer
+    int32_t tmp_y0;    // canvas row of tmp row 0
+    int32_t y0;        // first canvas row this dispatch produces
+    int32_t ny;        // rows produced by this dispatch
+    int32_t dst_w;     // destination raster width (the cropped output)
+    int32_t dst_h;     // destination raster height
+};
+
+struct KArgsBandQuant {
     int32_t C;
     int32_t H;
     int32_t W;
+    int32_t ny;
+    int32_t y0;
+    int32_t band_h;
     int32_t pad0;
+    int32_t pad1;
 };
 
 // v = round(clip((v + 1) / 2, 0, 1) * 255) / 255, in place: the 8-bit grid the reference
-// quantises the decoded image to before the wavelet colour fix. One fused pass; clang vectorises
-// it, and it beats the equivalent vDSP chain (which needs eight separate passes) by 2.5x.
-void quantise_to_8bit_grid(float* x, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        float v = (x[i] + 1.0f) * 0.5f;
-        v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-        x[i] = std::round(v * 255.0f) / 255.0f;
-    }
+// quantises the decoded image to before the wavelet colour fix. The wavelet stage now does this on
+// the GPU into a u8 canvas (kernel_vae_band_quantise), which is the only form of the decoded image
+// that stays resident; the table below is the one thing the combine kernel needs back from it.
+//
+// The values are the host's own float32 k / 255, computed once, so reading the u8 canvas back
+// reproduces the previous float grid bit for bit (a shader compiled with -ffast-math would turn
+// the division into a reciprocal multiply and land on a different rounding for some k).
+const float* grid_lut() {
+    static const std::vector<float> table = [] {
+        std::vector<float> t(256);
+        for (int k = 0; k < 256; ++k) t[(size_t)k] = (float)k / 255.0f;
+        return t;
+    }();
+    return table.data();
 }
 
-// f32 [-1,1] plane -> u8 plane: round(clip((v + 1) / 2, 0, 1) * 255). Evaluated in double,
-// which is the form the parity harness checks the `--align nofix` PNG against: in float32 a few
-// taps land exactly on .5 and round the other way. This path only runs for that diagnostic mode.
+// Same grid computed in double, which is the form the parity harness checks the `--align nofix`
+// PNG against: in float32 a few taps land exactly on .5 and round the other way. This path only
+// runs for that diagnostic mode.
 void quantise_to_u8(const float* x, uint8_t* dst, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         double v = ((double)x[i] + 1.0) * 0.5;
@@ -309,6 +332,83 @@ void ensure_dir(const std::string& path) {
                                  withIntermediateDirectories:YES
                                                   attributes:nil
                                                        error:nil];
+    }
+}
+
+// Receives one normalised decoder band (planar f32 [3][ny][Ow] in [-1,1], GPU memory, row stride
+// `band_rows`) and turns it into the form the tail keeps: the quantised 8 bit grid canvas for the
+// wavelet colour fix, or the interleaved raster directly for the `--align nofix` diagnostic.
+// Nothing here allocates per band, so a 16K canvas costs 3 bytes per pixel instead of 12.
+struct DecodeSink {
+    gpu::Device* dev = nullptr;
+    gpu::Buf* qt = nullptr;   // [3][canvas_h][canvas_w] u8 quantised grid (wavelet path)
+    uint8_t* raster = nullptr;
+    int out_w = 0;
+    int out_h = 0;
+    int canvas_w = 0;
+    int canvas_h = 0;
+    bool wavelet = true;
+    bool dump_failed = false;
+    FILE* dump = nullptr;     // [3][canvas_h][canvas_w] f32, written band by band
+};
+
+void decode_band_sink(void* ctx, int y0, int ny, int band_rows, const float* band) {
+    DecodeSink* s = static_cast<DecodeSink*>(ctx);
+    if (s->dump) {
+        for (int c = 0; c < 3; ++c) {
+            const long off = (long)(sizeof(float) *
+                                    ((size_t)c * (size_t)s->canvas_h + (size_t)y0) *
+                                    (size_t)s->canvas_w);
+            if (fseek(s->dump, off, SEEK_SET) != 0 ||
+                fwrite(band + (size_t)c * band_rows * s->canvas_w, sizeof(float),
+                       (size_t)ny * s->canvas_w, s->dump) != (size_t)ny * s->canvas_w) {
+                fprintf(stderr, "vosr: short write to the vae_dec_rgb dump\n");
+                s->dump_failed = true;
+                fclose(s->dump);
+                s->dump = nullptr;
+                return;
+            }
+        }
+    }
+    if (s->wavelet) {
+        KArgsBandQuant q{};
+        q.C = 3;
+        q.H = s->canvas_h;
+        q.W = s->canvas_w;
+        q.ny = ny;
+        q.y0 = y0;
+        q.band_h = band_rows;
+        s->dev->dispatch("kernel_vae_band_quantise",
+                         (uint32_t)((s->canvas_w + 255) / 256), (uint32_t)ny, 3, 256, 1, 1, &q,
+                         sizeof(q), {band, s->qt->p});
+        return;
+    }
+    // nofix: the reference rounds in double on the host, so this diagnostic path keeps that form.
+    // The band's channel stride is `band_rows`, not `ny`, so each plane is copied on its own.
+    std::vector<float> host((size_t)3 * ny * s->canvas_w);
+    for (int c = 0; c < 3; ++c) {
+        memcpy(host.data() + (size_t)c * ny * s->canvas_w,
+               band + (size_t)c * band_rows * s->canvas_w,
+               sizeof(float) * (size_t)ny * s->canvas_w);
+    }
+    std::vector<uint8_t> plane(host.size());
+    for (int c = 0; c < 3; ++c) {
+        quantise_to_u8(host.data() + (size_t)c * ny * s->canvas_w,
+                       plane.data() + (size_t)c * ny * s->canvas_w, (size_t)ny * s->canvas_w);
+    }
+    const int nx = std::min(s->canvas_w, s->out_w);
+    for (int r = 0; r < ny; ++r) {
+        const int y = y0 + r;
+        if (y >= s->out_h) break;
+        const uint8_t* p0 = plane.data() + (size_t)0 * ny * s->canvas_w + (size_t)r * s->canvas_w;
+        const uint8_t* p1 = plane.data() + (size_t)1 * ny * s->canvas_w + (size_t)r * s->canvas_w;
+        const uint8_t* p2 = plane.data() + (size_t)2 * ny * s->canvas_w + (size_t)r * s->canvas_w;
+        uint8_t* d = s->raster + (size_t)y * s->out_w * 3;
+        for (int x = 0; x < nx; ++x) {
+            d[x * 3 + 0] = p0[x];
+            d[x * 3 + 1] = p1[x];
+            d[x * 3 + 2] = p2[x];
+        }
     }
 }
 
@@ -566,110 +666,131 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         return 1;
     }
 
-    // ---- VAE decode ----
+    // ---- VAE decode: banded, straight into the quantised u8 canvas ----
     dev.set_profile_label("vae_decode");
     StageClock stage_dec(dev, "vae_decode");
     const int Oh = lh * AE_FACTOR;
     const int Ow = lw * AE_FACTOR;
     const size_t opix = (size_t)Oh * Ow;
-    // The wavelet colour fix quantises the decoded image to the 8 bit grid before blending,
-    // so that path decodes straight into the GPU target buffer (shared memory, no host round
-    // trip) and quantises it in place; the uv planes stay on the GPU between the two blurs.
-    gpu::Buf* g_target = nullptr;
-    std::vector<float> sr_host;
-    if (cfg.wavelet_fix) {
-        g_target = &ensure("pipe.target", sizeof(float) * 3 * opix);
-        if (!g_target->ok()) {
-            fprintf(stderr, "vosr: wavelet buffers allocation failed\n");
+    // The exact unpadded target extent (Wt_orig x Ht_orig) is the raster the writer consumes.
+    const int out_w = std::min(Wt_orig, Ow);
+    const int out_h = std::min(Ht_orig, Oh);
+    // Host pixels are per call: a process-static buffer would be shared by every session and
+    // every concurrent call in this process.  It is device-owned shared memory so the wavelet and
+    // the nofix path write the finished raster directly; the caller's vector gets one copy.
+    gpu::Buf& g_rgb = ensure("pipe.rgb", (size_t)3 * out_w * out_h);
+    if (!g_rgb.ok()) {
+        fprintf(stderr, "vosr: output raster allocation failed\n");
+        return 1;
+    }
+    uint8_t* rgb = g_rgb.as<uint8_t>();
+
+    // The wavelet colour fix quantises the decoded image to the 8 bit grid before blending, so
+    // that path keeps the decoded image as a u8 canvas (3 bytes per pixel) instead of three f32
+    // planes (12): the only full-canvas buffer the tail needs. Nothing else in the pipeline ever
+    // materialises the restored canvas in f32.
+    DecodeSink ds;
+    ds.dev = &dev;
+    ds.qt = cfg.wavelet_fix ? &ensure("pipe.qt", 3 * opix) : nullptr;
+    ds.raster = rgb;
+    ds.out_w = out_w;
+    ds.out_h = out_h;
+    ds.canvas_w = Ow;
+    ds.canvas_h = Oh;
+    ds.wavelet = cfg.wavelet_fix;
+    ds.dump = nullptr;
+    if (ds.qt && !ds.qt->ok()) {
+        fprintf(stderr, "vosr: decoded canvas allocation failed\n");
+        return 1;
+    }
+    if (!dump_dir.empty()) {
+        const std::string dp = dump_dir + "/vae_dec_rgb.bin";
+        ds.dump = fopen(dp.c_str(), "wb");
+        if (!ds.dump) {
+            fprintf(stderr, "vosr: cannot write '%s'\n", dp.c_str());
             return 1;
         }
-    } else {
-        sr_host.assign(3 * opix, 0.0f);
     }
-    float* sr_rgb = cfg.wavelet_fix ? g_target->as<float>() : sr_host.data();
-    run_vae_decode_tiled(dev, weights, z.data(), lh, lw, sr_rgb, Oh, Ow,
-                         cfg.vae_tile_size);
+    run_vae_decode_tiled(dev, weights, z.data(), lh, lw, Oh, Ow, cfg.vae_tile_size,
+                         decode_band_sink, &ds);
+    if (ds.dump) {
+        const bool closed = fclose(ds.dump) == 0;
+        ds.dump = nullptr;
+        if (!closed) {
+            fprintf(stderr, "vosr: short write to the vae_dec_rgb dump\n");
+            return 1;
+        }
+    }
+    if (ds.dump_failed) return 1;
     stage_dec.end(&t.vae_decode_ms, srows);
-    if (!dump("vae_dec_rgb.bin", sr_rgb, 3 * opix, sizeof(float))) return 1;
 
-    // ---- output pixels ----
+    // ---- wavelet colour fix: strip based, in place on the u8 raster ----
     dev.set_profile_label("image");
     StageClock stage_img(dev, "wavelet+enc");
-    // Host pixels are per call: a process-static buffer would be shared by every session and
-    // every concurrent call in this process.
-    std::vector<uint8_t> rgb_out((size_t)3 * opix);
-    uint8_t* rgb = rgb_out.data();
-    vImage_Buffer dst_buf{rgb, (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)3 * Ow};
     if (cfg.wavelet_fix) {
-        gpu::Buf& g_wsrc = ensure("pipe.wsrc", sizeof(float) * 3 * opix);
-        gpu::Buf& g_tmp_t = ensure("pipe.tmp_t", sizeof(float) * 3 * opix);
-        gpu::Buf& g_tmp_s = ensure("pipe.tmp_s", sizeof(float) * 3 * opix);
-        gpu::Buf& g_out = ensure("pipe.out", sizeof(float) * 3 * opix);
-        gpu::Buf& g_rgba = ensure("pipe.rgba", 4 * opix);
-        if (!g_wsrc.ok() || !g_tmp_t.ok() || !g_tmp_s.ok() || !g_out.ok() || !g_rgba.ok()) {
-            fprintf(stderr, "vosr: wavelet buffers allocation failed\n");
+        constexpr int R = 15;          // kWaveletRadius
+        constexpr int kStrip = 512;    // output rows per strip
+        const int tmp_rows = kStrip + 2 * R;
+        gpu::Buf& g_tmp_t = ensure("pipe.wtmp_t", sizeof(float) * 3 * (size_t)tmp_rows * Ow);
+        gpu::Buf& g_tmp_s = ensure("pipe.wtmp_s", sizeof(float) * 3 * (size_t)tmp_rows * Ow);
+        if (!g_tmp_t.ok() || !g_tmp_s.ok()) {
+            fprintf(stderr, "vosr: wavelet strip buffers allocation failed\n");
             return 1;
         }
-        for (int c = 0; c < 3; ++c) quantise_to_8bit_grid(sr_rgb + (size_t)c * opix, opix);
-        KArgsWavelet wv{3, Oh, Ow, 0};
         // the wavelet source is the working image itself unless it had to be resized
-        void* wsrc = lq_gpu->p;
-        dev.begin();
+        gpu::Buf* wsrc = lq_gpu;
+        gpu::Buf g_wsrc;
         if (Wt != Ow || Ht != Oh) {
+            g_wsrc = ensure("pipe.wsrc", sizeof(float) * 3 * opix);
+            if (!g_wsrc.ok()) {
+                fprintf(stderr, "vosr: resized wavelet source allocation failed\n");
+                return 1;
+            }
+            dev.begin();
             run_resize_rgb(dev, 3, Ht, Wt, Oh, Ow, lq_gpu->p, g_wsrc.p);
-            wsrc = g_wsrc.p;
+            dev.commit();
+            wsrc = &g_wsrc;
         }
-        dev.dispatch("kernel_wavelet_blur_h", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv, sizeof(wv),
-                     {g_target->p, wsrc, g_tmp_t.p, g_tmp_s.p});
-        dev.dispatch("kernel_wavelet_blur_v_combine", (uint32_t)Oh, 1, 1, 256, 1, 1, &wv,
-                     sizeof(wv),
-                     {g_tmp_t.p, g_tmp_s.p, g_target->p, g_out.p, g_rgba.p});
-        dev.commit();
-        vImage_Buffer src_buf{g_rgba.p, (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)4 * Ow};
-        if (vImageConvert_RGBA8888toRGB888(&src_buf, &dst_buf, kvImageNoFlags) != kvImageNoError) {
-            fprintf(stderr, "vosr: RGBA to RGB conversion failed\n");
+        const gpu::Buf& g_lut = ensure("pipe.glut", 256 * sizeof(float));
+        if (!g_lut.ok()) {
+            fprintf(stderr, "vosr: 8 bit grid table allocation failed\n");
             return 1;
         }
-    } else {
-        // planar [-1,1] f32 -> three u8 planes -> interleaved RGB
-        std::vector<uint8_t> plane(3 * opix);
-        for (int c = 0; c < 3; ++c) {
-            quantise_to_u8(sr_rgb + (size_t)c * opix, plane.data() + (size_t)c * opix, opix);
-        }
-        vImage_Buffer p0{plane.data(), (vImagePixelCount)Oh, (vImagePixelCount)Ow, (size_t)Ow};
-        vImage_Buffer p1{plane.data() + opix, (vImagePixelCount)Oh, (vImagePixelCount)Ow,
-                         (size_t)Ow};
-        vImage_Buffer p2{plane.data() + 2 * opix, (vImagePixelCount)Oh,
-                         (vImagePixelCount)Ow, (size_t)Ow};
-        if (vImageConvert_Planar8toRGB888(&p0, &p1, &p2, &dst_buf, kvImageNoFlags) !=
-            kvImageNoError) {
-            fprintf(stderr, "vosr: planar to RGB conversion failed\n");
-            return 1;
+        memcpy(g_lut.p, grid_lut(), 256 * sizeof(float));
+        for (int y0 = 0; y0 < Oh; y0 += kStrip) {
+            const int y1 = std::min(y0 + kStrip, Oh);
+            const int t0 = std::max(0, y0 - R);
+            const int t1 = std::min(Oh, y1 + R);
+            KArgsWaveletBand wv{};
+            wv.C = 3;
+            wv.H = Oh;
+            wv.W = Ow;
+            wv.plane = Oh * Ow;
+            wv.tmp_rows = t1 - t0;
+            wv.tmp_y0 = t0;
+            wv.y0 = t0;
+            wv.ny = t1 - t0;
+            wv.dst_w = out_w;
+            wv.dst_h = out_h;
+            dev.begin();
+            dev.dispatch("kernel_wavelet_blur_h_band", (uint32_t)(t1 - t0), 1, 1, 256, 1, 1, &wv,
+                         sizeof(wv), {ds.qt->p, wsrc->p, g_tmp_t.p, g_tmp_s.p, g_lut.p});
+            // The vertical pass indexes the staged window from tmp_y0 and produces the strip's own
+            // rows, so only its dispatch origin moves.
+            wv.y0 = y0;
+            wv.ny = y1 - y0;
+            dev.dispatch("kernel_wavelet_blur_v_combine_band", (uint32_t)(y1 - y0), 1, 1, 256, 1,
+                         1, &wv, sizeof(wv),
+                         {g_tmp_t.p, g_tmp_s.p, ds.qt->p, g_lut.p, rgb});
+            dev.commit();
         }
     }
     t.wavelet_ms = stage_img.end(nullptr, srows);
 
-    // ---- crop back to the exact unpadded target extent (Wt_orig x Ht_orig) ----
-    const int keep_w = Wt_orig;
-    const int keep_h = Ht_orig;
-    int out_w = Ow, out_h = Oh;
-    std::vector<uint8_t> cropped;
-    const uint8_t* out_px = rgb;
-    if (keep_w != Ow || keep_h != Oh) {
-        out_w = std::min(keep_w, Ow);
-        out_h = std::min(keep_h, Oh);
-        cropped.assign((size_t)3 * out_w * out_h, 0);
-        for (int y = 0; y < out_h; ++y) {
-            memcpy(cropped.data() + (size_t)y * out_w * 3, rgb + (size_t)y * Ow * 3,
-                   (size_t)out_w * 3);
-        }
-        out_px = cropped.data();
-    }
-
     t.total_gpu_ms = t.vae_encode_ms + t.dinov2_ms + t.dit_ms + t.vae_decode_ms + t.wavelet_ms;
     t.total_wall_ms = now_ms() - started_ms;
     print_stage_stats(stat_rows);
-    out_rgb->assign(out_px, out_px + (size_t)3 * out_w * out_h);
+    out_rgb->assign(rgb, rgb + (size_t)3 * out_w * out_h);
     *result_w = out_w;
     *result_h = out_h;
     if (timings) *timings = t;

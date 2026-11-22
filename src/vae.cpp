@@ -919,8 +919,8 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
 void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                           const float* sr_latent, int lh, int lw,
-                          float* out_rgb, int H, int W,
-                          int vae_tile_size) {
+                          int H, int W, int vae_tile_size, VaeBandSink sink,
+                          void* sink_ctx) {
     const int out_h = lh * AE_FACTOR;
     const int out_w = lw * AE_FACTOR;
     if (H != out_h || W != out_w) {
@@ -949,48 +949,61 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     const int ph = tile_lh * AE_FACTOR;
     const int pw = tile_lw * AE_FACTOR;
-    gpu::Buf& acc = dev.scratch("vae.dec.acc", sizeof(float) * 3 * (size_t)out_h * out_w);
-    gpu::Buf& wacc = dev.scratch("vae.dec.wacc", sizeof(float) * (size_t)out_h * out_w);
+    // The decoded canvas is never materialised: one tile row of the grid is accumulated at a time
+    // (a [3][ph][W] and a [ph][W] window instead of the whole output), normalised into a band and
+    // handed to the sink.  That is what keeps 8K and 16K inside the machine's memory: the full
+    // canvas accumulators cost 16 B per output pixel.
+    gpu::Buf& acc = dev.scratch("vae.dec.acc", sizeof(float) * 3 * (size_t)ph * out_w);
+    gpu::Buf& wacc = dev.scratch("vae.dec.wacc", sizeof(float) * (size_t)ph * out_w);
+    gpu::Buf& band = dev.scratch("vae.dec.band", sizeof(float) * 3 * (size_t)ph * out_w);
     gpu::Buf& gw = dev.scratch("vae.dec.gw", sizeof(float) * 3 * (size_t)ph * pw);
-    gpu::Buf& pix = dev.scratch("vae.dec.pix", sizeof(float) * 3 * (size_t)out_h * out_w);
     gpu::Buf& src_g = dev.scratch("vae.dec.src", sizeof(float) * (size_t)16 * lh * lw);
-    if (!acc.ok() || !wacc.ok() || !gw.ok() || !pix.ok() || !src_g.ok()) {
+    if (!acc.ok() || !wacc.ok() || !band.ok() || !gw.ok() || !src_g.ok()) {
         vosr::fail("vae decode: blend buffers allocation failed\n");
     }
-    memset(acc.p, 0, sizeof(float) * 3 * (size_t)out_h * out_w);
-    memset(wacc.p, 0, sizeof(float) * (size_t)out_h * out_w);
     memcpy(src_g.p, sr_latent, sizeof(float) * (size_t)16 * lh * lw);
     run_gauss2d(dev, 3, ph, pw, gw.p);
 
     float* in = s.in.as<float>();
     const float* out = s.out.as<float>();
 
-    constexpr int kTilesPerCommit = 8;
-    int issued = 0;
-    bool open = false;
-    for (int hi : h_pos) {
-        for (int wi : w_pos) {
-            if (!open) {
-                dev.begin();
-                open = true;
+    // The accumulation window is [win_y0, win_y0 + ph) of the output canvas. Each row of tiles
+    // covers exactly its own window, so the tile accumulator's y0 is always 0; when the window
+    // advances, the rows the next row of tiles still touches are slid down instead of being
+    // recomputed, and only the rows that enter it fresh are zeroed. A pixel is emitted once no
+    // tile row can reach it any more, which is the next row's first canvas row.
+    int win_y0 = 0;
+    memset(acc.p, 0, sizeof(float) * 3 * (size_t)ph * out_w);
+    memset(wacc.p, 0, sizeof(float) * (size_t)ph * out_w);
+    for (size_t r = 0; r < h_pos.size(); ++r) {
+        const int hi = h_pos[r];
+        const int a = hi * AE_FACTOR;
+        const int shift = a - win_y0;
+        if (shift > 0) {
+            const size_t keep = (size_t)(ph - shift) * (size_t)out_w;
+            for (int c = 0; c < 3; ++c) {
+                float* base = acc.as<float>() + (size_t)c * ph * out_w;
+                memmove(base, base + (size_t)shift * out_w, sizeof(float) * keep);
+                memset(base + keep, 0, sizeof(float) * ((size_t)shift * (size_t)out_w));
             }
+            float* wb = wacc.as<float>();
+            memmove(wb, wb + (size_t)shift * out_w, sizeof(float) * keep);
+            memset(wb + keep, 0, sizeof(float) * ((size_t)shift * (size_t)out_w));
+            win_y0 = a;
+        }
+        dev.begin();
+        for (int wi : w_pos) {
             run_crop(dev, 16, lh, lw, tile_lh, tile_lw, hi, wi, src_g.p, in);
             decode_tile(dev, weights, s, tile_lh, tile_lw);
-            run_tile_acc(dev, 3, out_h, out_w, ph, pw, hi * AE_FACTOR, wi * AE_FACTOR, out, gw.p,
-                         acc.p, wacc.p);
-            if (++issued == kTilesPerCommit) {
-                dev.commit();
-                issued = 0;
-                open = false;
-            }
+            run_tile_acc(dev, 3, ph, out_w, ph, pw, 0, wi * AE_FACTOR, out, gw.p, acc.p,
+                         wacc.p);
         }
+        run_tile_norm(dev, 3, ph, out_w, acc.p, wacc.p, band.p);
+        dev.commit();
+        const int next_y = (r + 1 < h_pos.size()) ? h_pos[r + 1] * AE_FACTOR : out_h;
+        const int ny = std::min(ph, std::max(0, next_y - win_y0));
+        if (ny > 0) sink(sink_ctx, win_y0, ny, ph, band.as<float>());
     }
-    if (open) dev.commit();
-
-    dev.begin();
-    run_tile_norm(dev, 3, out_h, out_w, acc.p, wacc.p, pix.p);
-    dev.commit();
-    memcpy(out_rgb, pix.p, sizeof(float) * 3 * (size_t)out_h * out_w);
 }
 
 } // namespace vosr
