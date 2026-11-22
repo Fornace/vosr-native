@@ -618,19 +618,26 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     const bool dit_i8 = weights.has("dit.blocks.0.attn.qkv.weight") &&
                         weights.get("dit.blocks.0.attn.qkv.weight").dtype == "I8";
     const size_t zca_tile = (size_t)Z_CA_TOKENS * DIT_DIM;
-    std::vector<float> z_ca((size_t)ntiles * zca_tile, 0.0f);
+    // The W8A8 checkpoint makes the f32 z_ca redundant (the DiT consumes the int8 form and its
+    // per-token scale), so it is only stacked when a dump asks for it. Holding it costs 1.82 GB
+    // of host RAM at 8K and 7.7 GB at 16K.
+    const bool want_zca_f32 = !dit_i8 || !dump_dir.empty();
+    std::vector<float> z_ca;
     std::vector<int8_t> z_ca_q;
     std::vector<float> z_ca_scale;
+    if (want_zca_f32) z_ca.assign((size_t)ntiles * zca_tile, 0.0f);
     if (dit_i8) {
         z_ca_q.assign((size_t)ntiles * zca_tile, 0);
         z_ca_scale.assign((size_t)ntiles * Z_CA_TOKENS, 0.0f);
     }
     run_dinov2_and_mlp_ca_batched(dev, weights, g_lq11.as<float>(), Ht, Wt, tiles, lt_size,
-                                  cfg.batch_tiles, z_ca.data(),
+                                  cfg.batch_tiles, want_zca_f32 ? z_ca.data() : nullptr,
                                   dit_i8 ? z_ca_q.data() : nullptr,
                                   dit_i8 ? z_ca_scale.data() : nullptr);
     stage_dino.end(&t.dinov2_ms, srows);
-    if (!dump("dino_z_ca.bin", z_ca.data(), z_ca.size(), sizeof(float))) return 1;
+    if (want_zca_f32 && !dump("dino_z_ca.bin", z_ca.data(), z_ca.size(), sizeof(float))) {
+        return 1;
+    }
 
     // ---- initial noise ----
     std::vector<float> z((size_t)LAT_CH * lh * lw, 0.0f);
@@ -663,7 +670,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         const float t_next = 1.0f - (float)(s + 1) / (float)steps;
         const double t_dit = now_ms();
         run_dit_batched_step(dev, weights, latent.data(), z.data(), lh, lw, tiles, lt_size,
-                             cfg.batch_tiles, t_cur, z_ca.data(),
+                             cfg.batch_tiles, t_cur, want_zca_f32 ? z_ca.data() : nullptr,
                              dit_i8 ? z_ca_q.data() : nullptr,
                              dit_i8 ? z_ca_scale.data() : nullptr, u.data());
         const float dt = t_cur - t_next;

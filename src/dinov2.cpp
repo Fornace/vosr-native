@@ -349,7 +349,7 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
                                    const float* lq_rgb, int H, int W,
                                    const std::vector<std::pair<int, int>>& tile_coords,
                                    int lt_size, int batch_tiles,
-                                   float* out_z_ca, int8_t* out_z_ca_q, float* out_z_ca_scale) {
+                                   float* out_z_ca, int8_t* out_z_ca_q, float* out_z_ca_scale) {  // out_z_ca may be null when out_z_ca_q carries the same data
     const int ntiles = (int)tile_coords.size();
     if (ntiles == 0) return;
     const int bmax = std::max(1, batch_tiles);
@@ -598,8 +598,13 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
         }
 
         // ---- 6. hand the batch results back ----
+        // The W8A8 path makes `z_ca` redundant: the DiT reads the int8 form and its per-token
+        // scale, and stacking the f32 form for the whole canvas costs 7.7 GB at 16K.
         const size_t tile_elems = (size_t)Z_TOKENS * DIT_DIM;
-        memcpy(out_z_ca + (size_t)start * tile_elems, zca, sizeof(float) * (size_t)B * tile_elems);
+        if (out_z_ca) {
+            memcpy(out_z_ca + (size_t)start * tile_elems, zca,
+                   sizeof(float) * (size_t)B * tile_elems);
+        }
         if (want_q) {
             memcpy(out_z_ca_q + (size_t)start * tile_elems, zcaq,
                    sizeof(int8_t) * (size_t)B * tile_elems);
