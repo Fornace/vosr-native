@@ -455,7 +455,6 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
                    double started_ms, std::vector<uint8_t>* out_rgb, int* result_w,
                    int* result_h, VosrTimings* timings) {
     VosrTimings t;
-    const double t_pass = started_ms;
     if (!dump_dir.empty()) ensure_dir(dump_dir);
     // Per-stage GPU/host accounting, printed with VOSR_STATS=1 (see StageStat).
     std::vector<StageStat> stat_rows;
