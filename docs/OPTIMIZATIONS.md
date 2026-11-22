@@ -133,7 +133,7 @@ Two numerical details that make the u8 form bit-exact:
   `float32 k / 255`. A shader built with `-ffast-math` turns `/ 255.0f` into a reciprocal multiply
   and lands on a different rounding for some `k`, which would show up as ±1 in the PNG.
 
-### 5.2 GPU working image (`src/pipeline.mm`, `src/vae.cpp`, `src/dinov2.cpp`)
+### 5.3 GPU working image (`src/pipeline.mm`, `src/vae.cpp`, `src/dinov2.cpp`)
 
 The resized `[0,1]` canvas was copied back to the host twice (a dump copy and a `vDSP_vsmsa`
 `[0,1] -> [-1,1]` pass), and then **both** the VAE encoder and DINOv2 copied their own full-canvas
@@ -143,21 +143,38 @@ crops tiles straight out of it (its `[H,W] -> [Hp,Wp]` reflect pad became `kerne
 instead of a host buffer), and DINOv2 crops out of it in place. The sub-64-latent reflect pad that
 keeps small inputs at 1:1 scale is a dispatch too.
 
-### 5.3 Measured
+### 5.4 Dead f32 `z_ca` (`src/dinov2.cpp`, `src/pipeline.mm`)
+
+`run_dinov2_and_mlp_ca_batched` always stacked the whole-canvas f32 `mlp_ca` output into the
+caller's buffer, and `dit.cpp` only reads it when the checkpoint is not W8A8. The shipped pack
+always is, and the cross-attention GEMM consumes the int8 form plus its per-token scale, so the
+stack was dead: 455 MB of host RAM at 4K, 1.82 GB at 8K, 7.7 GB at 16K. It is now skipped unless a
+caller asks for the f32 form or a dump directory asks for the tap.
+
+### 5.5 Measured
 
 Interleaved A/B under `fornace-gpu-lock`, minimum of 2-3 runs each, against the build before 5.1:
 
-| | 4K before | 4K after 5.1 | 4K after 5.2 | 8K before | 8K after 5.1 | 16K before | 16K after |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `wavelet` stage (ms) | 39.4 | 17.8 | 19.9 | 147.6 | 60.7 | 13390 | 218 |
-| peak RSS (MB) | 4447 | 3774 | **2815** | 12109 | 9357 | 30616 | **17605** |
-| stage total (ms) | 13075 | 12154 | 13555\* | 44809 | 44337\* | 213316 | 197172\* |
+| | 4K before | 4K 5.1 | 4K 5.2 | 4K 5.4 | 8K before | 8K 5.1 | 8K 5.4 | 16K before | 16K 5.4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `wavelet` stage (ms) | 39.4 | 17.8 | 19.9 | 14.7 | 147.6 | 60.7 | 60.5 | 13390 | **219** |
+| peak RSS (MB) | 4447 | 3774 | 2815 | 2815 | 12109 | 9357 | **3888** | 30616 | **10089** |
 
-\* the machine's throughput drifted by up to 1.5x between runs during this work (the same 8K
-workload measured 44.3 s and 28.4 s in different sessions), so the wall-time columns of the later
-rows are not directly comparable; the RSS and stage-share columns are, and both were re-measured
-back to back. The `wavelet` column is the clearest single number: **13.4 s -> 0.22 s at 16K**, which
-is the paging the old full-canvas colour fix caused.
+The `wavelet` row is the clearest single number: **13.4 s -> 0.22 s at 16K**, which is the paging
+the old full-canvas colour fix caused. Peak RSS falls **3.0x at 16K** (30.6 GB -> 10.1 GB) and
+**3.1x at 8K**, so 16K now runs entirely in RAM on a 48 GB machine.
+
+Wall time is not tabulated across these rows: the machine's throughput drifted by up to 1.7x between
+sessions during this work (the same 8K workload measured 44.3 s and 28.4 s in different sessions,
+and an unchanged stage moved by 30 % between two back-to-back runs), so only measurements taken
+interleaved in one session are compared. Where an A/B was run that way:
+
+| pair | stage total | notes |
+|---|---:|---|
+| 4K, baseline vs 5.1 | 13075 -> 12154 ms (-7.0 %) | min of 2 interleaved runs |
+| 4K, baseline vs 5.2 | 14331 -> 13555 ms (-5.4 %) | min of 2 interleaved runs |
+| 8K, baseline vs 5.1 | 44809 -> 44337 ms (-1.1 %) | outside the noise floor |
+| 16K, baseline vs 5.1 | 221.5 -> 199.7 s (-9.8 %) | single runs, machine drifting slower |
 
 PNG output is **byte-identical** to the previous build at 1K, 2K, 4K, 8K and 16K (the 16K PNG is
 293.6 MB and compares equal byte for byte), and the `vae_dec_rgb` intermediate dump matches bit for
