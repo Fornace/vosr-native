@@ -368,8 +368,9 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
     const size_t act_elem = dino_i8 ? 2 : 4;
     const size_t ca_elem = ca_i8 ? 2 : 4;
 
-    gpu::Buf& b_lq = dev.scratch("dino.lq", (size_t)3 * H * W * 4);
-    memcpy(b_lq.p, lq_rgb, sizeof(float) * (size_t)3 * H * W);
+    // The working image is already GPU shared memory (src/pipeline.mm resizes it there), so the
+    // per-tile bicubic crops read it in place instead of through a full-canvas copy.
+    const void* b_lq = lq_rgb;
     gpu::Buf& b_bounds = dev.scratch("dino.bounds", (size_t)bmax * 4 * 4);
     gpu::Buf& b_crops = dev.scratch("dino.crops", (size_t)bmax * 3 * DINO_SIZE * DINO_SIZE * 4);
     gpu::Buf& b_patches =
@@ -456,7 +457,7 @@ void run_dinov2_and_mlp_ca_batched(gpu::Device& dev, const SafetensorsFile& weig
 
         dev.begin();
         // ---- 1. crop + normalize, patch embed ----
-        crop_bicubic_norm(dev, kc, b_lq.p, b_bounds.p, b_crops.p);
+        crop_bicubic_norm(dev, kc, b_lq, b_bounds.p, b_crops.p);
         patch_gather(dev, kp, b_crops.p, b_patches.p);
         patch_embed(dev, weights, kp, b_patches.p, pe_b, pos_embed, x);
         cls_embed(dev, kp, pos_embed, x);

@@ -124,6 +124,21 @@ struct KArgsWaveletBand {
     int32_t dst_h;     // destination raster height
 };
 
+struct KArgsReflectPadHost {
+    int32_t C;
+    int32_t H;
+    int32_t W;
+    int32_t Hp;
+    int32_t Wp;
+};
+
+struct KArgsScaleBias {
+    long n;
+    float scale;
+    float bias;
+    int32_t pad0;
+};
+
 struct KArgsBandQuant {
     int32_t C;
     int32_t H;
@@ -501,31 +516,13 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         // Reflect-pad the [Ht, Wt] resized crop at (0, 0) onto the [need_h, need_w] working
         // canvas so [0..Ht_orig, 0..Wt_orig] stays at 1:1 target scale and cropping the
         // top-left [Ht_orig, Wt_orig] after decode/wavelet preserves the full input region.
-        auto reflect_idx = [](int i, int n) -> int {
-            if (n <= 1) return 0;
-            const int p = 2 * (n - 1);
-            int m = i % p;
-            if (m < 0) m += p;
-            return (m < n) ? m : (p - m);
-        };
-        std::vector<int> rmap((size_t)need_h), cmap((size_t)need_w);
-        for (int y = 0; y < need_h; ++y) rmap[(size_t)y] = (y < Ht) ? y : reflect_idx(y, Ht);
-        for (int x = 0; x < need_w; ++x) cmap[(size_t)x] = (x < Wt) ? x : reflect_idx(x, Wt);
-        const float* src_p = g_lq01.as<float>();
-        float* dst_p = g_pad.as<float>();
-        for (int c = 0; c < 3; ++c) {
-            const float* sc = src_p + (size_t)c * Ht * Wt;
-            float* dc = dst_p + (size_t)c * need_h * need_w;
-            for (int y = 0; y < need_h; ++y) {
-                const float* srow = sc + (size_t)rmap[(size_t)y] * Wt;
-                float* drow = dc + (size_t)y * need_w;
-                if (need_w == Wt) {
-                    memcpy(drow, srow, sizeof(float) * (size_t)Wt);
-                } else {
-                    memcpy(drow, srow, sizeof(float) * (size_t)Wt);
-                    for (int x = Wt; x < need_w; ++x) drow[x] = srow[cmap[(size_t)x]];
-                }
-            }
+        {
+            KArgsReflectPadHost rp{3, Ht, Wt, need_h, need_w};
+            dev.begin();
+            dev.dispatch("kernel_reflect_pad_f32", (uint32_t)((need_w + 255) / 256),
+                         (uint32_t)need_h, 3, 256, 1, 1, &rp, sizeof(rp),
+                         {g_lq01.p, g_pad.p});
+            dev.commit();
         }
         lq_gpu = &g_pad;
         fprintf(stderr,
@@ -539,12 +536,25 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     }
     fprintf(stderr, "vosr: latent %dx%d (%d ch)\n", lw, lh, LAT_CH);
 
+    // [0,1] -> [-1,1] on the GPU. The encoder and DINOv2 used to consume a host copy of this
+    // canvas (plus a second host copy of the [0,1] form for the dump): at 16K that is 6.4 GB of
+    // host RAM and four full-canvas passes, and neither stage ever needs the pixels on the CPU.
     const size_t lq_elems = (size_t)3 * Ht * Wt;
-    std::vector<float> lq01(lq_elems);
-    memcpy(lq01.data(), lq_gpu->p, sizeof(float) * lq_elems);
-    std::vector<float> lq(lq_elems);
-    const float lq_scale = 2.0f, lq_bias = -1.0f; // [0,1] -> [-1,1]
-    vDSP_vsmsa(lq01.data(), 1, &lq_scale, &lq_bias, lq.data(), 1, lq_elems);
+    gpu::Buf& g_lq11 = ensure("pipe.lq11", sizeof(float) * lq_elems);
+    if (!g_lq11.ok()) {
+        fprintf(stderr, "vosr: working image allocation failed\n");
+        return 1;
+    }
+    {
+        KArgsScaleBias sb{};
+        sb.n = (long)lq_elems;
+        sb.scale = 2.0f;
+        sb.bias = -1.0f;
+        dev.begin();
+        dev.dispatch("kernel_scale_bias_f32", (uint32_t)((lq_elems + 255) / 256), 1, 1, 256, 1, 1,
+                     &sb, sizeof(sb), {lq_gpu->p, g_lq11.p});
+        dev.commit();
+    }
     stage_resize.end(&t.resize_ms, srows);
 
     // ---- DiT tile grid (latent space) ----
@@ -586,16 +596,19 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         return true;
     };
 
+    if (!dump("lq_rgb01.bin", lq_gpu->p, (size_t)3 * Ht * Wt, sizeof(float)) ||
+        !dump("lq_rgb.bin", g_lq11.p, (size_t)3 * Ht * Wt, sizeof(float))) {
+        return 1;
+    }
+
     // ---- VAE encode ----
     dev.set_profile_label("vae_encode");
     StageClock stage_enc(dev, "vae_encode");
     std::vector<float> latent((size_t)LAT_CH * lh * lw, 0.0f);
-    run_vae_encode_tiled(dev, weights, lq.data(), Ht, Wt, latent.data(), lh, lw,
+    run_vae_encode_tiled(dev, weights, g_lq11.as<float>(), Ht, Wt, latent.data(), lh, lw,
                          cfg.vae_tile_size);
     stage_enc.end(&t.vae_encode_ms, srows);
-    if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float)) ||
-        !dump("lq_rgb.bin", lq.data(), lq.size(), sizeof(float)) ||
-        !dump("lq_rgb01.bin", lq01.data(), lq01.size(), sizeof(float))) {
+    if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float))) {
         return 1;
     }
 
@@ -612,7 +625,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
         z_ca_q.assign((size_t)ntiles * zca_tile, 0);
         z_ca_scale.assign((size_t)ntiles * Z_CA_TOKENS, 0.0f);
     }
-    run_dinov2_and_mlp_ca_batched(dev, weights, lq.data(), Ht, Wt, tiles, lt_size,
+    run_dinov2_and_mlp_ca_batched(dev, weights, g_lq11.as<float>(), Ht, Wt, tiles, lt_size,
                                   cfg.batch_tiles, z_ca.data(),
                                   dit_i8 ? z_ca_q.data() : nullptr,
                                   dit_i8 ? z_ca_scale.data() : nullptr);

@@ -675,28 +675,22 @@ void tile_params(int tile_size_px, int lh, int lw, int& lt, int& ov) {
     ov = std::min(ov, lt - 1);
 }
 
-// _pad_to_multiple(x, 8) with mode="reflect" (periodic reflect101), right/bottom only
-void pad_reflect(const float* src, int C, int H, int W, int Hp, int Wp, std::vector<float>& dst) {
-    dst.assign((size_t)C * Hp * Wp, 0.0f);
-    auto reflect_idx = [](int i, int n) -> int {
-        if (n <= 1) return 0;
-        const int p = 2 * (n - 1);
-        int m = i % p;
-        if (m < 0) m += p;
-        return (m < n) ? m : (p - m);
-    };
-    std::vector<int> col((size_t)Wp), row((size_t)Hp);
-    for (int x = 0; x < Wp; ++x) col[(size_t)x] = (x < W) ? x : reflect_idx(x, W);
-    for (int y = 0; y < Hp; ++y) row[(size_t)y] = (y < H) ? y : reflect_idx(y, H);
-    for (int c = 0; c < C; ++c) {
-        const float* s = src + (size_t)c * H * W;
-        float* d = dst.data() + (size_t)c * Hp * Wp;
-        for (int y = 0; y < Hp; ++y) {
-            const float* srow = s + (size_t)row[(size_t)y] * W;
-            float* drow = d + (size_t)y * Wp;
-            for (int x = 0; x < Wp; ++x) drow[x] = srow[col[(size_t)x]];
-        }
-    }
+// _pad_to_multiple(x, 8) with mode="reflect" (periodic reflect101), right/bottom only. The
+// working image lives on the GPU, so the pad is one dispatch into a scratch buffer instead of a
+// host copy of the whole canvas.
+struct KArgsReflectPadHost {
+    int32_t C;
+    int32_t H;
+    int32_t W;
+    int32_t Hp;
+    int32_t Wp;
+};
+
+void pad_reflect_gpu(gpu::Device& dev, gpu::Buf& dst, const void* src, int C, int H, int W,
+                     int Hp, int Wp) {
+    KArgsReflectPadHost p{C, H, W, Hp, Wp};
+    dev.dispatch("kernel_reflect_pad_f32", (uint32_t)((Wp + 255) / 256), (uint32_t)Hp,
+                 (uint32_t)C, 256, 1, 1, &p, sizeof(p), {src, dst.p});
 }
 
 // ---------------------------------------------------------------------------
@@ -842,9 +836,18 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                 W, H, lh_p, lw_p, lw, lh);
     }
 
-    std::vector<float> padded;
-    if (Hp != H || Wp != W) pad_reflect(lq_rgb, 3, H, W, Hp, Wp, padded);
-    const float* src = padded.empty() ? lq_rgb : padded.data();
+    // The working image is already on the GPU (the caller resized it there), so the encoder crops
+    // tiles straight out of that buffer: no host copy of the canvas, and the [H, W] -> [Hp, Wp]
+    // reflect pad is one dispatch into scratch on the rare non-multiple-of-8 extent.
+    gpu::Buf pad_buf;
+    const float* src = lq_rgb;
+    if (Hp != H || Wp != W) {
+        pad_buf = dev.scratch("vae.enc.pad", sizeof(float) * (size_t)3 * Hp * Wp);
+        dev.begin();
+        pad_reflect_gpu(dev, pad_buf, lq_rgb, 3, H, W, Hp, Wp);
+        dev.commit();
+        src = pad_buf.as<float>();
+    }
 
     int lt = 0, ov = 0;
     const bool tiled = vae_tile_size > 0;
@@ -871,10 +874,8 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     gpu::Buf& wacc = dev.scratch("vae.enc.wacc", sizeof(float) * (size_t)lh_p * lw_p);
     gpu::Buf& gw = dev.scratch("vae.enc.gw", sizeof(float) * (size_t)lc * th * tw);
     gpu::Buf& lat = dev.scratch("vae.enc.lat", sizeof(float) * (size_t)lc * lh_p * lw_p);
-    gpu::Buf& src_g = dev.scratch("vae.enc.src", sizeof(float) * (size_t)3 * Hp * Wp);
     memset(acc.p, 0, sizeof(float) * (size_t)lc * lh_p * lw_p);
     memset(wacc.p, 0, sizeof(float) * (size_t)lh_p * lw_p);
-    memcpy(src_g.p, src, sizeof(float) * (size_t)3 * Hp * Wp);
     run_gauss2d(dev, lc, th, tw, gw.p);
 
     float* in = s.in.as<float>();
@@ -895,7 +896,7 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
                 open = true;
             }
             run_crop(dev, 3, Hp, Wp, tile_px_h, tile_px_w, hi * AE_FACTOR, wi * AE_FACTOR,
-                     src_g.p, in);
+                     src, in);
             encode_tile(dev, weights, s, tile_px_h, tile_px_w);
             run_tile_acc(dev, lc, lh_p, lw_p, th, tw, hi, wi, out, gw.p, acc.p, wacc.p);
             if (++issued == kTilesPerCommit) {

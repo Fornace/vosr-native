@@ -1072,6 +1072,54 @@ static inline int reflect101(int i, int n) {
     return j < n ? j : period - j;
 }
 
+// [C][H][W] F32 -> [C][Hp][Wp] F32 reflect-101 pad (right and bottom only, the padding the
+// tiled VAE encoder needs to reach a multiple of 8).  The restoration keeps its working image on
+// the GPU, so the pad that used to be a host copy is one dispatch.
+struct KArgsReflectPad {
+    int C;
+    int H;
+    int W;
+    int Hp;
+    int Wp;
+};
+
+kernel void kernel_reflect_pad_f32(
+        constant KArgsReflectPad & p [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device float * dst [[buffer(2)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const int x = int(tgpig.x) * 256 + int(tid);
+    const int y = int(tgpig.y);
+    const int c = int(tgpig.z);
+    if (x >= p.Wp || y >= p.Hp) return;
+    const ulong splane = ulong(p.H) * ulong(p.W);
+    const ulong srow = ulong(y < p.H ? y : reflect101(y, p.H)) * ulong(p.W);
+    const int sx = x < p.W ? x : reflect101(x, p.W);
+    dst[ulong(c) * ulong(p.Hp) * ulong(p.Wp) + ulong(y) * ulong(p.Wp) + ulong(x)] =
+        src[ulong(c) * splane + srow + ulong(sx)];
+}
+
+// out[i] = src[i] * scale + bias, the [0,1] working image -> the [-1,1] range the encoder and
+// DINOv2 consume.  Both stay on the GPU: the encoder crops tiles straight out of the buffer and
+// the previous host copy plus vDSP pass cost 6.4 GB at 16K.
+struct KArgsScaleBias {
+    long n;
+    float scale;
+    float bias;
+    int pad0;
+};
+
+kernel void kernel_scale_bias_f32(
+        constant KArgsScaleBias & p [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device float * dst [[buffer(2)]],
+        uint gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const long i = long(gid) * 256 + long(tid);
+    if (i < p.n) dst[i] = src[i] * p.scale + p.bias;
+}
+
 // Which grid row of the staged band one threadgroup covers, and the canvas row it reads.
 static inline bool wavelet_band_row(constant KArgsWaveletBand & p, uint gid, int * tmp_row,
                                    int * canvas_row) {
