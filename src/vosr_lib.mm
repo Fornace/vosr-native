@@ -153,11 +153,13 @@ int vosr_session_open(const char* weights_path, const char* metallib_path,
         return VOSR_BAD_ARGUMENT;
     }
     vosr_session* s = new vosr_session();
+    const double t_init0 = vosr::now_ms();
     if (!s->dev.init(metallib_path)) {
         set_err(err, err_len, "Metal initialisation failed for metallib '%s'", metallib_path);
         delete s;
         return VOSR_ERROR;
     }
+    const double t_init = vosr::now_ms();
     try {
         if (!s->weights.load(weights_path, s->dev)) {
             set_err(err, err_len, "cannot load weights '%s'", weights_path);
@@ -170,8 +172,13 @@ int vosr_session_open(const char* weights_path, const char* metallib_path,
         return VOSR_ERROR;
     }
     s->device_name = s->dev.device_name();
-    fprintf(stderr, "vosr_lib: %s, weights %.1f MiB\n", s->device_name.c_str(),
-            (double)s->weights.file_bytes() / (1024.0 * 1024.0));
+    // Opening a session is the expensive part of an in-process call (the Metal library plus the
+    // weight map), so the split is reported: a caller that opens one session per request pays this
+    // every time, and keeping the session turns it into a one-off.
+    fprintf(stderr,
+            "vosr_lib: %s, weights %.1f MiB, library init %.1f ms, weights map %.1f ms\n",
+            s->device_name.c_str(), (double)s->weights.file_bytes() / (1024.0 * 1024.0),
+            t_init - t_init0, vosr::now_ms() - t_init);
     *out_session = s;
     return VOSR_OK;
 }
