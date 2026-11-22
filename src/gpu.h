@@ -57,6 +57,19 @@ public:
     double last_gpu_ms() const { return last_gpu_ms_; }
     size_t allocated_bytes() const;
 
+    // Accounting for one stage: reset before the stage, read after it. commit_wall is the host time
+    // blocked in commit()+waitUntilCompleted, commit_gpu the GPU time of those command buffers
+    // (which already contains the inter-kernel launch gaps). stage_wall - commit_wall is host work
+    // done between commits, and commit_wall - commit_gpu is driver submission and wake-up latency.
+    struct Stats {
+        double commit_wall_ms = 0.0;
+        double commit_gpu_ms = 0.0;
+        uint64_t commits = 0;
+        uint64_t dispatches = 0;
+    };
+    void reset_stats();
+    Stats stats() const;
+
 private:
     Impl* impl_ = nullptr;
     double last_wall_ms_ = 0.0;

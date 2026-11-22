@@ -40,6 +40,15 @@ struct Impl {
     std::string profile_label;
     std::string pending_name;
     std::map<std::string, std::array<double, 3>> profile_sums;  // name -> {sum, min, count}
+    // Accounting that is always on (a few adds per dispatch/commit): how much of the wall clock
+    // each command buffer spent executing on the GPU and how much the host waited for it. The
+    // difference against the stage wall time is the host-side work (copies, conversions) and the
+    // difference between the commit GPU time and the sum of the kernels it contains is the
+    // inter-kernel launch gap. Printed by dump_stats (VOSR_STATS=1).
+    double acc_commit_wall_ms = 0.0;
+    double acc_commit_gpu_ms = 0.0;
+    uint64_t n_commit = 0;
+    uint64_t n_dispatch = 0;
 };
 
 static Impl* g_impl = nullptr;
@@ -233,6 +242,9 @@ static void flush_and_time(Impl* im, double* wall_ms, double* gpu_ms) {
         vosr::fail("vosr::gpu: command buffer error: %s\n",
                 cmd.error.localizedDescription.UTF8String);
     }
+    im->acc_commit_wall_ms += wall;
+    im->acc_commit_gpu_ms += gpu;
+    im->n_commit += 1;
     if (wall_ms) *wall_ms = wall;
     if (gpu_ms) *gpu_ms = gpu;
 }
@@ -327,6 +339,7 @@ void Device::dispatch(const std::string& kernel,
     MTLSize grid = MTLSizeMake(gx, gy, gz);
     [impl_->enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     impl_->has_dispatched_in_enc = true;
+    impl_->n_dispatch += 1;
 }
 
 void Device::commit() {
@@ -340,6 +353,26 @@ void Device::commit() {
 void Device::set_profile_label(const char* label) {
     std::lock_guard<std::mutex> lk(impl_->mutex);
     impl_->profile_label = label ? label : "";
+}
+
+// Always-on accounting for one stage: call reset_stats(), run the stage, then read the three
+// numbers. cheap enough to leave in the hot path (four adds and three counters per dispatch).
+void Device::reset_stats() {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    impl_->acc_commit_wall_ms = 0.0;
+    impl_->acc_commit_gpu_ms = 0.0;
+    impl_->n_commit = 0;
+    impl_->n_dispatch = 0;
+}
+
+Device::Stats Device::stats() const {
+    std::lock_guard<std::mutex> lk(impl_->mutex);
+    Stats s;
+    s.commit_wall_ms = impl_->acc_commit_wall_ms;
+    s.commit_gpu_ms = impl_->acc_commit_gpu_ms;
+    s.commits = impl_->n_commit;
+    s.dispatches = impl_->n_dispatch;
+    return s;
 }
 
 void Device::dump_profile() {

@@ -51,6 +51,48 @@ double now_ms() {
 
 namespace {
 
+// One stage's GPU/host split (see gpu::Device::Stats). `wall` is the surrounding clock, so
+// `host` is everything the stage did outside a command buffer (copies, conversions, host math)
+// and `submit` is the part of each commit the GPU did not occupy (driver + wake-up latency).
+struct StageStat {
+    const char* name = nullptr;
+    double wall = 0.0;
+    vosr::gpu::Device::Stats gpu;
+};
+
+bool stats_enabled() {
+    static const bool on = [] {
+        const char* e = getenv("VOSR_STATS");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
+
+void print_stage_stats(const std::vector<StageStat>& rows) {
+    if (!stats_enabled()) return;
+    fprintf(stderr,
+            "vosr: stage split (ms)  stage        wall   gpu_exec   submit    host   commits  "
+            "dispatches\n");
+    double wall = 0.0, gpu = 0.0, submit = 0.0, host = 0.0;
+    for (const StageStat& r : rows) {
+        const double g = r.gpu.commit_gpu_ms;
+        const double sub = r.gpu.commit_wall_ms - g;
+        const double h = r.wall - r.gpu.commit_wall_ms;
+        fprintf(stderr, "vosr: %-12s %10.1f %10.1f %8.1f %7.1f %9llu %11llu\n", r.name, r.wall, g,
+                sub, h, (unsigned long long)r.gpu.commits,
+                (unsigned long long)r.gpu.dispatches);
+        wall += r.wall;
+        gpu += g;
+        submit += sub;
+        host += h;
+    }
+    fprintf(stderr, "vosr: %-12s %10.1f %10.1f %8.1f %7.1f\n", "TOTAL", wall, gpu, submit, host);
+}
+
+} // namespace
+
+namespace {
+
 constexpr int AE_FACTOR = 8;
 constexpr int LAT_CH = 16;
 constexpr int Z_CA_TOKENS = 1024;
@@ -300,6 +342,24 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     VosrTimings t;
     const double t_pass = started_ms;
     if (!dump_dir.empty()) ensure_dir(dump_dir);
+    // Per-stage GPU/host accounting, printed with VOSR_STATS=1 (see StageStat).
+    std::vector<StageStat> stat_rows;
+    struct StageClock {
+        gpu::Device& dev;
+        const char* name;
+        double t0;
+        StageClock(gpu::Device& d, const char* n) : dev(d), name(n), t0(now_ms()) {
+            dev.reset_stats();
+        }
+        double end(double* out, std::vector<StageStat>* rows) {
+            const double w = now_ms() - t0;
+            if (out) *out = w;
+            if (rows) rows->push_back({name, w, dev.stats()});
+            return w;
+        }
+    };
+    const bool want_stats = stats_enabled();
+    std::vector<StageStat>* const srows = want_stats ? &stat_rows : nullptr;
     auto ensure = [&](const char* name, size_t need) -> gpu::Buf& {
         return dev.scratch(name, need);
     };
@@ -312,6 +372,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- GPU PIL-bicubic resize of the LQ image to the working resolution ----
     dev.set_profile_label("resize");
+    StageClock stage_resize(dev, "resize");
     gpu::Buf& g_img = ensure("pipe.img", sizeof(float) * (size_t)3 * H0 * W0);
     gpu::Buf& g_lq01 = ensure("pipe.lq", sizeof(float) * (size_t)3 * Ht * Wt);
     if (!g_img.ok() || !g_lq01.ok()) {
@@ -384,7 +445,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     std::vector<float> lq(lq_elems);
     const float lq_scale = 2.0f, lq_bias = -1.0f; // [0,1] -> [-1,1]
     vDSP_vsmsa(lq01.data(), 1, &lq_scale, &lq_bias, lq.data(), 1, lq_elems);
-    t.resize_ms = now_ms() - t_pass;
+    stage_resize.end(&t.resize_ms, srows);
 
     // ---- DiT tile grid (latent space) ----
     const int lt_size = DIT_TILE_LATENT;
@@ -427,11 +488,11 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- VAE encode ----
     dev.set_profile_label("vae_encode");
-    double t_stage = now_ms();
+    StageClock stage_enc(dev, "vae_encode");
     std::vector<float> latent((size_t)LAT_CH * lh * lw, 0.0f);
     run_vae_encode_tiled(dev, weights, lq.data(), Ht, Wt, latent.data(), lh, lw,
                          cfg.vae_tile_size);
-    t.vae_encode_ms = now_ms() - t_stage;
+    stage_enc.end(&t.vae_encode_ms, srows);
     if (!dump("vae_enc_latent.bin", latent.data(), latent.size(), sizeof(float)) ||
         !dump("lq_rgb.bin", lq.data(), lq.size(), sizeof(float)) ||
         !dump("lq_rgb01.bin", lq01.data(), lq01.size(), sizeof(float))) {
@@ -440,7 +501,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- DINOv2 + mlp_ca -> z_ca ----
     dev.set_profile_label("dinov2");
-    t_stage = now_ms();
+    StageClock stage_dino(dev, "dinov2");
     const bool dit_i8 = weights.has("dit.blocks.0.attn.qkv.weight") &&
                         weights.get("dit.blocks.0.attn.qkv.weight").dtype == "I8";
     const size_t zca_tile = (size_t)Z_CA_TOKENS * DIT_DIM;
@@ -455,7 +516,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
                                   cfg.batch_tiles, z_ca.data(),
                                   dit_i8 ? z_ca_q.data() : nullptr,
                                   dit_i8 ? z_ca_scale.data() : nullptr);
-    t.dinov2_ms = now_ms() - t_stage;
+    stage_dino.end(&t.dinov2_ms, srows);
     if (!dump("dino_z_ca.bin", z_ca.data(), z_ca.size(), sizeof(float))) return 1;
 
     // ---- initial noise ----
@@ -481,7 +542,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- diffusion steps ----
     dev.set_profile_label("dit");
-    t_stage = now_ms();
+    StageClock stage_dit(dev, "dit");
     const int steps = std::max(1, cfg.infer_steps);
     std::vector<float> u((size_t)LAT_CH * lh * lw, 0.0f);
     for (int s = 0; s < steps; ++s) {
@@ -499,7 +560,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
                     dt, now_ms() - t_dit);
         }
     }
-    t.dit_ms = now_ms() - t_stage;
+    stage_dit.end(&t.dit_ms, srows);
     if (!dump("dit_u_out.bin", u.data(), u.size(), sizeof(float)) ||
         !dump("sr_latent.bin", z.data(), z.size(), sizeof(float))) {
         return 1;
@@ -507,7 +568,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     // ---- VAE decode ----
     dev.set_profile_label("vae_decode");
-    t_stage = now_ms();
+    StageClock stage_dec(dev, "vae_decode");
     const int Oh = lh * AE_FACTOR;
     const int Ow = lw * AE_FACTOR;
     const size_t opix = (size_t)Oh * Ow;
@@ -528,12 +589,12 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
     float* sr_rgb = cfg.wavelet_fix ? g_target->as<float>() : sr_host.data();
     run_vae_decode_tiled(dev, weights, z.data(), lh, lw, sr_rgb, Oh, Ow,
                          cfg.vae_tile_size);
-    t.vae_decode_ms = now_ms() - t_stage;
+    stage_dec.end(&t.vae_decode_ms, srows);
     if (!dump("vae_dec_rgb.bin", sr_rgb, 3 * opix, sizeof(float))) return 1;
 
     // ---- output pixels ----
     dev.set_profile_label("image");
-    t_stage = now_ms();
+    StageClock stage_img(dev, "wavelet+enc");
     // Host pixels are per call: a process-static buffer would be shared by every session and
     // every concurrent call in this process.
     std::vector<uint8_t> rgb_out((size_t)3 * opix);
@@ -586,7 +647,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
             return 1;
         }
     }
-    t.wavelet_ms = now_ms() - t_stage;
+    t.wavelet_ms = stage_img.end(nullptr, srows);
 
     // ---- crop back to the exact unpadded target extent (Wt_orig x Ht_orig) ----
     const int keep_w = Wt_orig;
@@ -607,6 +668,7 @@ int run_image_core(gpu::Device& dev, const SafetensorsFile& weights, const float
 
     t.total_gpu_ms = t.vae_encode_ms + t.dinov2_ms + t.dit_ms + t.vae_decode_ms + t.wavelet_ms;
     t.total_wall_ms = now_ms() - started_ms;
+    print_stage_stats(stat_rows);
     out_rgb->assign(out_px, out_px + (size_t)3 * out_w * out_h);
     *result_w = out_w;
     *result_h = out_h;
