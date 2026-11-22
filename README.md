@@ -104,6 +104,12 @@ Per-dispatch GPU profiling is available at run time via `VOSR_PROFILE=all` or `V
    - Keeps `Q * scale * log2(e)` in 16 registers per thread, eliminates 16 KB of threadgroup staging and its barrier, and splits the key loop into unguarded full blocks plus one tail block (51 TF/s, `-2.8%` to `-4.0%`).
 6. **Channel-Last `F16 [H][W][C]` VAE Inter-Layer Planes & `[PH][PW][IC]` `xp` Staging (`shaders/vae_ops.metal`, `src/vae.cpp`)**:
    - Converts both `xp` and internal VAE feature maps (`cur, nxt, tmp, skip`) to channel-last `F16`, making 3x3 and 1x1 tensor convolutions stride-1 along `IC`, running 1x1 convs at full `F16 x F16` tensor rate (**2.50x faster**), eliminating all threadgroup transpose kernels (**`xp` writers 2.16x faster**), and speeding up `encoder.conv_in` (**4.40x**), `decoder.conv_out` (**3.78x**), `mid_attn` (**1.87x**), and `tile_normalize` (**37x at 4K**).
+7. **Streaming Decode and Banded Colour Fix (`src/vae.cpp`, `src/pipeline.mm`)**:
+   - The decoder no longer materialises the restored canvas: it accumulates one row of tiles at a time in a sliding `[3][512][W] + [512][W]` window and quantises the completed rows into a single u8 canvas (3 B/px) that is also the output raster.
+   - The wavelet colour fix runs in 512-row strips with a 15-row reflect halo, reads the u8 grid through the host's exact `k/255` table (so the result is bit-identical to the f32 path) and writes RGB8 straight into the cropped raster. The RGBA staging buffer, the f32 result canvas and the host quantise pass are gone.
+   - Peak RSS `4447 -> 2815 MB` at 4K and `30.6 -> 17.6 GB` at 16K; the colour-fix stage at 16K drops from `13.4 s` to `0.22 s`, which was the paging it used to cause.
+8. **GPU-Resident Working Image (`src/pipeline.mm`, `src/vae.cpp`, `src/dinov2.cpp`)**:
+   - The resized `[0,1]` canvas stays on the GPU (one `kernel_scale_bias_f32` produces the `[-1,1]` form); the VAE encoder and DINOv2 crop tiles straight out of it and both reflect pads are dispatches, removing three redundant full-canvas copies and 12.9 GB of host memcpy at 16K.
 
 ---
 
@@ -158,6 +164,7 @@ Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 | --- | --- |
 | `README.md` | overview, Homes table, CLI flags, quantization and benchmark tables |
 | `docs/OPTIMIZATIONS.md` | consolidated hardware/kernel optimization log, A/B tables, and rejected variants |
+| `docs/PIXEL_DECODER.md` | unbuilt specification for a direct-from-DiT ConvNeXt head that would replace the VAE decoder |
 | `src/kernel_abi.md` | host-to-shader-to-weights ABI contract and launch grid table |
 | `src/vae.cpp` | Qwen-Image 2D VAE encoder/decoder, channel-last F16 inter-layer planes, GPU tile blend |
 | `src/dinov2.cpp` | DINOv2-L/14 blocks 0..17, patch embed, cls strip, layer_norm, mlp_ca |

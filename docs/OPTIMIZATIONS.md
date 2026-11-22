@@ -103,7 +103,133 @@ Before quantizing or packing weights, `scripts/export_vosr_weights.py` performs 
 
 ---
 
-## 5. Measured Negative Results (Tested & Reverted)
+## 5. Streaming Decode, Banded Colour Fix and the 8K/16K Memory Wall
+
+### 5.1 Band-streamed decoder (`src/vae.cpp`, `-16 B/px` of canvas, `-49 %` wavelet)
+
+The decoder used to accumulate the **whole restored canvas** in three f32 planes plus an overlap
+weight plane, normalise it into a fourth canvas and hand that to a full-canvas wavelet that needed
+four more f32 canvases (target/source horizontal blur, f32 result) plus an RGBA staging buffer:
+**137 B per output pixel**, 9.2 GB at 8K and 36 GB at 16K, and the colour-fix stage paged.
+
+The decoder now walks the tile grid one row of tiles at a time. Its accumulation window is
+`[3][512][W]` plus `[512][W]`, and when the window advances the rows the *next* row of tiles still
+touches are slid down instead of being recomputed, with only the newly entered rows zeroed. Rows
+strictly below the next row's first canvas row are final (a tile grid never revisits them), so they
+are normalised into a band and emitted.
+
+The emitted rows are quantised on the GPU to the 8-bit grid the colour fix blends against
+(`round(clip((v+1)/2,0,1) * 255)`) into **one u8 canvas**, which is also the output raster. 3 B/px
+instead of 12. The wavelet then runs in 512-row strips with a 15-row reflect halo and writes
+interleaved RGB8 straight into the cropped raster, so the RGBA8 staging buffer, the f32 result
+canvas, the host-side `quantise_to_8bit_grid` pass and the `vImageConvert_RGBA8888toRGB888` pass are
+all gone.
+
+Two numerical details that make the u8 form bit-exact:
+
+* `kernel_vae_band_quantise` stores the integer `k = round(clip((v+1)/2,0,1) * 255)` with MSL's
+  `round` (ties away from zero, like C's `roundf`, not `rint`'s ties-to-even).
+* The combine and horizontal-blur kernels read `k` back through a 256-entry table of the host's own
+  `float32 k / 255`. A shader built with `-ffast-math` turns `/ 255.0f` into a reciprocal multiply
+  and lands on a different rounding for some `k`, which would show up as ±1 in the PNG.
+
+### 5.2 GPU working image (`src/pipeline.mm`, `src/vae.cpp`, `src/dinov2.cpp`)
+
+The resized `[0,1]` canvas was copied back to the host twice (a dump copy and a `vDSP_vsmsa`
+`[0,1] -> [-1,1]` pass), and then **both** the VAE encoder and DINOv2 copied their own full-canvas
+staging buffer out of it. At 16K that is three redundant 3-plane f32 canvases and 12.9 GB of host
+memcpy. The `[-1,1]` image is now one GPU buffer produced by `kernel_scale_bias_f32`, the encoder
+crops tiles straight out of it (its `[H,W] -> [Hp,Wp]` reflect pad became `kernel_reflect_pad_f32`
+instead of a host buffer), and DINOv2 crops out of it in place. The sub-64-latent reflect pad that
+keeps small inputs at 1:1 scale is a dispatch too.
+
+### 5.3 Measured
+
+Interleaved A/B under `fornace-gpu-lock`, minimum of 2-3 runs each, against the build before 5.1:
+
+| | 4K before | 4K after 5.1 | 4K after 5.2 | 8K before | 8K after 5.1 | 16K before | 16K after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `wavelet` stage (ms) | 39.4 | 17.8 | 19.9 | 147.6 | 60.7 | 13390 | 218 |
+| peak RSS (MB) | 4447 | 3774 | **2815** | 12109 | 9357 | 30616 | **17605** |
+| stage total (ms) | 13075 | 12154 | 13555\* | 44809 | 44337\* | 213316 | 197172\* |
+
+\* the machine's throughput drifted by up to 1.5x between runs during this work (the same 8K
+workload measured 44.3 s and 28.4 s in different sessions), so the wall-time columns of the later
+rows are not directly comparable; the RSS and stage-share columns are, and both were re-measured
+back to back. The `wavelet` column is the clearest single number: **13.4 s -> 0.22 s at 16K**, which
+is the paging the old full-canvas colour fix caused.
+
+PNG output is **byte-identical** to the previous build at 1K, 2K, 4K, 8K and 16K (the 16K PNG is
+293.6 MB and compares equal byte for byte), and the `vae_dec_rgb` intermediate dump matches bit for
+bit. Three small non-multiple-of-8 inputs (400x300, 126x142, 194x240, all below the 64-latent DiT
+tile so both reflect-pad paths run) are byte-identical as well.
+
+---
+
+## 6. Where the remaining time goes
+
+Per-kernel `VOSR_PROFILE=all` at 4K (81 tiles), summed as `mean x calls`, on the final build:
+
+| stage | kernel sum (ms) | share | dominant kernel | share of stage |
+|---|---:|---:|---|---:|
+| `dit` | 3289 | 41.6 % | `mul_mm_i8_convrot_{f16out,}_64x128` | 62.2 % |
+| | | | `flash_attn_nax_d64_f16out` | 21.9 % |
+| | | | row kernels (swiglu, qkv prep, rms+quant, quant) | 14.4 % |
+| `vae_decode` | 2126 | 26.9 % | `vae_conv2d_tensor_3x3_96x64_f16` | 81.5 % |
+| `vae_encode` | 1563 | 19.8 % | `vae_conv2d_tensor_3x3_96x64_f16` | 74.6 % |
+| `dinov2` | 910 | 11.5 % | `mul_mm_i8_convrot_{f16out,}_64x128` | 59.9 % |
+
+Achieved throughput against the documented ceilings (see section 7 of the earlier text, the
+`64x128` and `96x64` shapes):
+
+| work | FLOPs at 4K | measured time | achieved | documented ceiling |
+|---|---:|---:|---:|---:|
+| DiT INT8 ConvRot GEMMs | 197 TFLOP | 2046 ms | **96.3 TF/s** | 89 TF/s measured on `qkv` alone |
+| DiT FP16 flash attention | 37.6 TFLOP | 719 ms | **52.3 TF/s** | 61 TF/s FP16 tensor peak |
+| VAE decode 3x3 tensor conv | 86.4 TFLOP | 1732 ms | **49.9 TF/s** | 48-56 TF/s |
+| VAE encode 3x3 tensor conv | 45.2 TFLOP | 1166 ms | **38.8 TF/s** | 48-56 TF/s |
+| whole pipeline | ~409 TFLOP | 7910 ms | 51.7 TF/s | |
+
+That is the reason the remaining wins are architectural rather than kernel-level: the dominant GEMM
+family is at or above the best measured single-GEMM rate, and attention is at 86 % of the FP16
+tensor ceiling. Three items are still visibly below their ceiling and are the next kernel work:
+
+1. **`vae_mid_attn` at 12.5 TF/s** (167 ms in decode, 195 ms in encode; 7.9 / 12.4 % of their
+   stages). 25.8 GFLOP per tile in 2.1 ms. The kernel launches `ceil(4096/32) = 128` threadgroups
+   of 256 threads, which is 3.2 waves on 40 cores, so it is occupancy-limited: split-KV with an
+   FP32 LSE merge, or 2x more query tiles, is the shape of the fix.
+2. **The DiT row kernels** (473 ms, 14.4 % of the stage) are at 542 GB/s on a 546 GB/s part, so
+   they can only be removed, not tuned: `swiglu_quantize` would fold into the `w12` GEMM epilogue
+   if the packed `w12` rows were interleaved as `[g0..g63, u0..u63, ...]` so a 64x128 tile holds
+   both halves of the gate, and `quantize_i8` of the attention output would fold into the
+   flash-attention epilogue.
+3. **`vae_encode` 3x3 tensor conv at 38.8 TF/s** versus 49.9 in the decoder, on the same kernel.
+   The encoder's early stages run at 512x512 with `IC = 96` and `OC = 96`, i.e. `K = 96*9 = 864`
+   with only one output-channel tile, so `ceil(OC/TM) = 1` and the grid has no second dimension to
+   fill a wave with.
+
+### 6.1 Audited and not pursued
+
+* **Command-buffer bubbles.** After 5.1/5.2 the pipeline is GPU-bound: at 8K the accounting shows
+  27950 ms of GPU execution against 297 ms of host work and 132 ms of driver submission, i.e.
+  **1.5 %**. There is nothing left to pipeline away with a persistent command buffer or ICB. What
+  *is* still serial is `load` (~140 ms) and `save` (1.6 s at 8K, 6.0 s at 16K, ~3-20 % of wall),
+  which run outside the stage clock; the PNG encoder is the largest remaining host-side stage at
+  16K and is a compression problem, not a Metal one.
+* **Session-open overhead in the in-process ABI** (`src/vosr_lib.mm`). Measured with a probe that
+  calls `vosr_upscale_rgb8` three times on one session: **0.2-0.9 ms per call** outside the
+  pipeline (the RGB8 -> planar f32 conversion, and the output `malloc` + copy). `vosr_session_open`
+  is 21 ms of Metal library creation plus 119 ms of weight mapping warm, up to ~505 ms cold, and
+  the first call in a fresh process adds ~55 ms of `newComputePipelineState` compilation. The
+  `+540 ms` in-app figure is that session, not the conversions: `MacResultUpscalingService.swift`
+  opens one session per call, so it pays the map and the cold pipeline compile every time.
+* **`128x128` GEMM, tail-aware swizzle, `BK=64/128` flash attention, `128x64` tensor conv, vImage
+  and vDSP bounces** remain rejected as documented earlier in this file; the measured rates above
+  are the hardware-bound verification that those shapes are not the constraint.
+
+---
+
+## 7. Measured Negative Results (Tested & Reverted)
 
 1. **`kernel_mul_mm_i8_convrot_128x128` (`TM=128, TN=128, NSG=8`)**: Measured 0.53x-0.86x the speed of `64x128` across all DiT/DINOv2 shapes (`89 -> 68 TF/s` on `qkv`). A 256-thread group occupies a full GPU core on M5 Max, preventing two 128-thread groups from co-residing and overlapping waves.
 2. **Tail-aware `convrot_swizzle` for `nM % 8 != 0` (`rows = B * 1025` in DINOv2)**: Measured 3.5% slower over 13 shapes because DINOv2 weights (3-7 MB) already fit in the 48 MB SLC cache between activation panels.
