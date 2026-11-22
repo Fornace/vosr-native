@@ -83,8 +83,13 @@
 // kernel_crop_2d_f32                     params KTileAcc {C, H, W, th, tw, y0, x0, pad0}
 //   [1] src f32 [C][H][W]  [2] dst_tile f32 [C][th][tw]
 //   grid (C, th, 1) threads (128, 1, 1)   (GPU tile crop out of the staged full image)
-// kernel_vae_mid_attn_{f32,f16}          params KArgsVaeAttn {C, N, scale, pad0}
-//   [1] qkv f16 [3][N][C]  [2] dst ACT [N][C]     grid (ceil(N/32), 1, 1) threads 256
+// kernel_vae_mid_attn_split_{f32,f16}    params KArgsVaeAttn {C, N, scale, pad0}
+//   [1] qkv f16 [3][N][C]  [2] part f32 [8][N][C] unscaled partial O  [3] logs f32 [2][8][N]
+//   grid (ceil(N/32), 8, 1) threads 256.  ATTN_BK = 128 keys per online-softmax block and
+//   ATTN_SPLIT = 8 threadgroups per query tile (shaders/vae_ops.metal); the host's grid depth and
+//   its scratch sizes must both agree with ATTN_SPLIT.
+// kernel_vae_mid_attn_merge_{f32,f16}    params KArgsVaeAttn
+//   [1] part  [2] logs  [3] dst ACT [N][C]        grid (ceil(N/32), 1, 1) threads 256
 // kernel_gaussian_weights_2d             params {C, th, tw, pad0, var, pad1}
 //   [1] dst f32 [C][th][tw]     grid (th, 1, 1) threads (256, 1, 1)
 // kernel_tile_accumulate                 params {C, H, W, th, tw, y0, x0, pad0}
@@ -251,7 +256,7 @@ std::string act_name(const char* stem, const char* tail = "") {
 // One dispatch cache per shape family: the names are built once, not per tile.
 struct KVaeNames {
     std::string norm_pad[3], poly2[3], up2x[2], attn_norm, pad16, conv3[3], conv3_planar16,
-        conv1, conv1_qkv, conv1_small, attn, small_oc, small_oc_cl;
+        conv1, conv1_qkv, conv1_small, attn_split, attn_merge, small_oc, small_oc_cl;
     KVaeNames() {
         norm_pad[0] = act_name("kernel_vae_norm_pad_cl", "_96");
         norm_pad[1] = act_name("kernel_vae_norm_pad_cl", "_192");
@@ -270,7 +275,8 @@ struct KVaeNames {
         conv1 = act_name("kernel_vae_conv2d_1x1_64x64");
         conv1_qkv = act_name("kernel_vae_conv2d_1x1_qkv");
         conv1_small = act_name("kernel_vae_conv2d_1x1_small_cl");
-        attn = act_name("kernel_vae_mid_attn");
+        attn_split = act_name("kernel_vae_mid_attn_split");
+        attn_merge = act_name("kernel_vae_mid_attn_merge");
         small_oc = "kernel_vae_conv2d_small_oc";
         small_oc_cl = act_name("kernel_vae_conv2d_small_oc_cl");
     }
@@ -541,10 +547,20 @@ void run_conv1_small_cl(gpu::Device& dev, CachedConv& c, int H, int W, const voi
                  sizeof(p), {c.wt, x_planar, out, c.bias, nullptr});
 }
 
+// Single head mid-block attention, C = 384.  The key blocks of one query tile are split across
+// ATTN_SPLIT threadgroups (shaders/vae_ops.metal) and kernel_vae_mid_attn_merge folds their
+// unscaled F32 partials with the FP32 log-sum-exp weights, so the two dispatches replace the single
+// whole-range pass.  The partial planes are per-device scratch: 8 * N * 384 F32, i.e. 50 MB on a
+// 64x64 latent tile.
 void run_mid_attn(gpu::Device& dev, int C, int N, const void* qkv_f16, void* out) {
+    constexpr int SPLIT = 8;
     KVaeAttn p{C, N, 1.0f / std::sqrt((float)C), 0};
-    dev.dispatch(vae_names().attn, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1, &p, sizeof(p),
-                 {qkv_f16, out});
+    gpu::Buf& part = dev.scratch("vae.attn_part", (size_t)(int64_t(SPLIT) * N * C) * sizeof(float));
+    gpu::Buf& logs = dev.scratch("vae.attn_logs", (size_t)(2 * int64_t(SPLIT) * N) * sizeof(float));
+    dev.dispatch(vae_names().attn_split, (uint32_t)((N + 31) / 32), SPLIT, 1, 256, 1, 1, &p,
+                 sizeof(p), {qkv_f16, part.p, logs.p});
+    dev.dispatch(vae_names().attn_merge, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1, &p, sizeof(p),
+                 {part.p, logs.p, out});
 }
 
 void run_gauss2d(gpu::Device& dev, int C, int th, int tw, void* dst) {

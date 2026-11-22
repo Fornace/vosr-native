@@ -110,6 +110,8 @@ Per-dispatch GPU profiling is available at run time via `VOSR_PROFILE=all` or `V
    - Peak RSS `4447 -> 2815 MB` at 4K and `30.6 -> 17.6 GB` at 16K; the colour-fix stage at 16K drops from `13.4 s` to `0.22 s`, which was the paging it used to cause.
 8. **GPU-Resident Working Image (`src/pipeline.mm`, `src/vae.cpp`, `src/dinov2.cpp`)**:
    - The resized `[0,1]` canvas stays on the GPU (one `kernel_scale_bias_f32` produces the `[-1,1]` form); the VAE encoder and DINOv2 crop tiles straight out of it and both reflect pads are dispatches, removing three redundant full-canvas copies and 12.9 GB of host memcpy at 16K.
+9. **Split-KV Mid-Block Attention (`shaders/vae_ops.metal`, `src/vae.cpp`, `12.5 -> 19.6 TF/s`)**:
+   - The online-softmax key block widens from 64 to 128 keys (the widest that keeps the F32 score staging plus the F16 probability tile inside the 32 KB threadgroup limit) and the key range of each 32-query tile is split across 8 threadgroups whose unscaled F32 partials are folded by an FP32 log-sum-exp merge kernel. The kernel is latency bound rather than tensor bound, so the launch goes from 128 to 1024 threadgroups and the stalls overlap: 1.58x in the decoder and 1.64x in the encoder in the pipeline. This is the one optimization whose output is not bit identical; the shift is 48-50 dB PSNR, which is the pipeline's own one-ULP noise floor (see `docs/OPTIMIZATIONS.md` 6.1).
 
 ---
 

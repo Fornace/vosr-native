@@ -661,12 +661,22 @@ kernel void kernel_vae_conv2d_1x1_small_cl(
 // ---------------------------------------------------------------------------------------------
 // Single head attention over the mid block: F16 qkv [3][N][C] -> channel-last [N][C] DT, C = 384.
 //
-// 32 queries x 64 keys per threadgroup on 8 simdgroups (256 threads), online softmax.  The thread
+// 32 queries x BK keys per threadgroup on 8 simdgroups (256 threads), online softmax.  The thread
 // count is 256, not 128, because the per-thread PV accumulator is the register budget that limits
 // this kernel: 6 channel chunks x TM*DN/threads floats is 96 registers at 128 threads and 48 at
 // 256, and the 256 thread launch is 1.09x (N = 4096) to 1.5x (N = 1024) faster and bit identical.
 // Halving the threadgroup footprint instead (an F16 score tile, 12.4 -> 4.4 KB) is 4% *slower*,
 // and so is a 2x larger query tile that halves the K/V re-read traffic (measurements: changes-*.md).
+//
+// BK is 128: the per key block cost (one F32 score staging, three threadgroup barriers, the
+// 384-wide PV rescale and six accumulator passes through the cooperative tensor) is what this
+// kernel pays for its register budget, so a wider key block amortizes it.  128 is the widest that
+// keeps `sp` F32 and `sph` F16 inside the 32 KB threadgroup limit (16 + 8 KB); measured 1.47x over
+// BK = 64 on 32 x 4096 and bit identical to it up to the exponent offset of the online softmax.
+//
+// The grid is (ceil(N/32), ATTN_SPLIT, 1): the threadgroups of one query tile divide its key blocks
+// evenly, each sweeping its own range with its own running max and sum and writing the *unscaled*
+// F32 partial, and kernel_vae_mid_attn_merge folds them with the FP32 log-sum-exp weights.
 //
 // The qkv planes are [N][C] F16, written straight by the three to_qkv dispatches (`proj`, `to_qkv`
 // in src/vae.cpp), so the channel axis is the contraction axis of both matmuls and is contiguous:
@@ -684,23 +694,42 @@ kernel void kernel_vae_conv2d_1x1_small_cl(
 // (`sph`) for the tensor op, and the row sum accumulates the same rounded F16 values that P * V
 // multiplies, so numerator and denominator agree; the score accumulators are not zeroed because
 // the S matmul uses mode::multiply.  `sp` is reused for the transposed O staging at the end.
+// Shapes of the mid-block attention.  32 queries per threadgroup, 8 simdgroups, split-KV across
+// ATTN_SPLIT threadgroups per query tile.  ATTN_BK = 128 is the widest key block that keeps the F32
+// score staging (16 KB) and the F16 P tile (8 KB) inside the 32 KB threadgroup limit; the split
+// raises the threadgroup count from 128 to 1024 on a 64x64 latent tile, which is what this kernel
+// needs because it is latency bound (barriers and dependent tensor ops), not throughput bound: 128
+// threadgroups of 256 threads already saturate the machine at one threadgroup per core slot, and
+// more of them overlap the stalls instead of queueing.  See docs/OPTIMIZATIONS.md section 6.
+enum : int {
+    ATTN_TM = 32,     // queries per threadgroup
+    ATTN_BK = 128,    // keys per online-softmax block
+    ATTN_SPLIT = 8,   // threadgroups per query tile
+};
+
 template <typename DT>
-kernel void kernel_vae_mid_attn(
+kernel void kernel_vae_mid_attn_impl(
         constant KArgsVaeAttn & p [[buffer(0)]],
         device const half * qkv [[buffer(1)]],
-        device DT * dst [[buffer(2)]],
-        uint gid [[threadgroup_position_in_grid]],
+        device float * part [[buffer(2)]],   // [ATTN_SPLIT][N][C] unscaled F32 partial O
+        device float * logs [[buffer(3)]],   // [2][ATTN_SPLIT][N] running max, then sum
+        uint3 gid [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 32;    // queries per threadgroup
-    constexpr int BK = 64;    // keys per block
     constexpr int DN = 64;    // head-dim chunk of one P*V matmul
     constexpr int NC = 6;     // C / DN for C = 384
     constexpr int NSLOT = 8;  // 8 threads (256 / TM) share a query, 8 keys each
     constexpr int NACC = TM * DN / 256;
 
+    constexpr int BK = ATTN_BK;
     const int C = p.C;
     const int N = p.N;
-    const int m0 = int(gid) * TM;
+    const int m0 = int(gid.x) * TM;
+    const int split = int(gid.y);
+    const int nblk = (N + BK - 1) / BK;
+    const int nbk = (nblk + ATTN_SPLIT - 1) / ATTN_SPLIT;
+    const int ib0 = split * nbk;
+    const int ib1 = min(nblk, ib0 + nbk);
     const int tm = min(TM, N - m0);
 
     threadgroup float sp[TM * BK];     // F32 score tile, then the transposed O staging
@@ -755,7 +784,8 @@ kernel void kernel_vae_mid_attn(
     const int slot = int(tid) & 7;
     const float scale_log2e = p.scale * M_LOG2E_F;
 
-    for (int ic = 0; ic < N; ic += BK) {
+    for (int ib = ib0; ib < ib1; ++ib) {
+        const int ic = ib * BK;
         const int nk = min(BK, N - ic);
         auto ks = tk.slice(0, ic);
         op_s.run(qs, ks, sacc);
@@ -808,9 +838,10 @@ kernel void kernel_vae_mid_attn(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // store O transposed back to [C][N] (coalesced over the token index); sp is free again
-    // store O channel last, [N][C], so consecutive threads write consecutive channels of one token
-    // (the planar [C][N] store here stepped a whole token plane per element)
+    // store the unscaled partial O channel last, [N][C] within this split's plane, so consecutive
+    // threads write consecutive channels of one token (the planar [C][N] store here stepped a whole
+    // token plane per element); sp is free again
+    device float * part_base = part + ulong(split) * ulong(N) * ulong(C);
     for (int dc = 0; dc < NC; ++dc) {
         FOR_UNROLL (int i = 0; i < NACC; ++i) {
             sp[int(rowmap[i]) * DN + int(colmap[i])] = ov[dc][i];
@@ -819,11 +850,73 @@ kernel void kernel_vae_mid_attn(
         for (int idx = int(tid); idx < tm * DN; idx += 256) {
             const int n = idx / DN;
             const int cd = idx - n * DN;
-            const float l = ml[TM + n];
-            const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-            dst[ulong(m0 + n) * ulong(C) + ulong(dc * DN + cd)] = (DT) (sp[idx] * inv);
+            part_base[ulong(m0 + n) * ulong(C) + ulong(dc * DN + cd)] = sp[idx];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (int(tid) < 2 * TM) {
+        const int r = int(tid) - (int(tid) < TM ? 0 : TM);
+        if (m0 + r < N) {
+            logs[ulong(tid < TM ? 0 : 1) * ulong(ATTN_SPLIT) * ulong(N) +
+                 ulong(split) * ulong(N) + ulong(m0 + r)] = ml[tid];
+        }
+    }
+}
+
+// Merge `ns` split-KV partials: O = sum_s part[s] * exp2(m_s - M) / sum_s l_s * exp2(m_s - M),
+// which is exact in F32 (the partials are unscaled sums and the weights are the log-sum-exp form of
+// the online softmax).  Grid (ceil(N/32), 1, 1), 256 threads: one threadgroup per 32 query rows
+// computes the S weights and the denominator of its rows once, then folds 32 x C elements.
+template <typename DT, int NS>
+kernel void kernel_vae_mid_attn_merge(
+        constant KArgsVaeAttn & p [[buffer(0)]],
+        device const float * part [[buffer(1)]],
+        device const float * logs [[buffer(2)]],
+        device DT * dst [[buffer(3)]],
+        uint gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TM = 32;
+    const int C = p.C;
+    const int N = p.N;
+    const int m0 = int(gid) * TM;
+    const int tm = min(TM, N - m0);
+
+    threadgroup float wgt[TM * NS];   // exp2(m_s - M) per (row, split)
+    threadgroup float invl[TM];
+
+    if (int(tid) < TM) {
+        float m = -FLT_MAX / 2;
+        FOR_UNROLL (int s = 0; s < NS; ++s) {
+            m = max(m, logs[ulong(s) * ulong(N) + ulong(m0 + int(tid))]);
+        }
+        invl[tid] = m;   // running max of the row, replaced by 1/L after the weights
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < TM * NS) {
+        const int r = int(tid) / NS;
+        const int s = int(tid) - r * NS;
+        wgt[int(tid)] = fast::exp2(logs[ulong(s) * ulong(N) + ulong(m0 + r)] - invl[r]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < TM) {
+        float l = 0.0f;
+        FOR_UNROLL (int s = 0; s < NS; ++s) {
+            l += wgt[int(tid) * NS + s] *
+                 logs[ulong(NS + s) * ulong(N) + ulong(m0 + int(tid))];
+        }
+        invl[tid] = l > 0.0f ? 1.0f / l : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong plane = ulong(N) * ulong(C);
+    for (int idx = int(tid); idx < tm * C; idx += 256) {
+        const int n = idx / C;
+        const int c = idx - n * C;
+        float acc = 0.0f;
+        FOR_UNROLL (int s = 0; s < NS; ++s) {
+            acc += part[ulong(s) * plane + ulong(m0 + n) * ulong(C) + ulong(c)] * wgt[n * NS + s];
+        }
+        dst[ulong(m0 + n) * ulong(C) + ulong(c)] = (DT) (acc * invl[n]);
     }
 }
 
@@ -1375,10 +1468,13 @@ template [[host_name("kernel_vae_conv2d_1x1_small_cl_" SUF)]]                   
     kernel void kernel_vae_conv2d_1x1_small_cl<ACT>(constant KArgsVaeConv2d &,                    \
         device const half *, device const float *, device ACT *, device const float *,             \
         device const ACT *, uint, ushort);                                                         \
-/* mid-block attention */                                                                         \
-template [[host_name("kernel_vae_mid_attn_" SUF)]]                                               \
-    kernel void kernel_vae_mid_attn<ACT>(constant KArgsVaeAttn &, device const half *,             \
-        device ACT *, uint, ushort);
+/* mid-block attention: split-KV partials plus their FP32 log-sum-exp merge */                    \
+template [[host_name("kernel_vae_mid_attn_split_" SUF)]]                                         \
+    kernel void kernel_vae_mid_attn_impl<ACT>(constant KArgsVaeAttn &, device const half *,       \
+        device float *, device float *, uint3, ushort);                                           \
+template [[host_name("kernel_vae_mid_attn_merge_" SUF)]]                                         \
+    kernel void kernel_vae_mid_attn_merge<ACT, ATTN_SPLIT>(constant KArgsVaeAttn &,               \
+        device const float *, device const float *, device ACT *, uint, ushort);
 
 VAE_ACT_INST("f32", float)
 VAE_ACT_INST("f16", half)

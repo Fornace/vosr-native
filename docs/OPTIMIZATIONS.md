@@ -211,15 +211,11 @@ That is the reason the remaining wins are architectural rather than kernel-level
 family is at or above the best measured single-GEMM rate, and attention is at 86 % of the FP16
 tensor ceiling. Three items are still visibly below their ceiling and are the next kernel work:
 
-1. **`vae_mid_attn` at 12.5 TF/s** (167 ms in decode, 195 ms in encode; 7.9 / 12.4 % of their
-   stages): 25.8 GFLOP per tile (`4 * 4096^2 * 384`) in 2.07 ms, against 52 TF/s for the DiT's
-   flash attention on the same tensor units. Two challenges are already recorded in the kernel's
-   own comment and both lost: an F16 score tile (halving the threadgroup footprint) is 4 % slower,
-   and a 2x larger query tile that halves the K/V re-read is slower still. The kernel launches
-   `ceil(4096/32) = 128` threadgroups of 256 threads, i.e. 3.2 waves on 40 cores, so the untested
-   hypothesis is the other direction: **split-KV with an FP32 LSE merge**, which raises the
-   threadgroup count and shortens each threadgroup rather than lengthening it. Worth ~1.5 % of
-   end-to-end time if it reaches 40 TF/s, which is why it was not forced through here.
+1. **`vae_mid_attn`** was 12.5 TF/s (167 ms in decode, 195 ms in encode; 7.9 / 12.4 % of their
+   stages). Done in 6.1: a 128-wide key block plus an 8-way split-KV with an FP32 LSE merge takes
+   the kernel to **19.6 TF/s in the pipeline (1.58x decode, 1.64x encode)**. The 40 TF/s target was
+   not reached and the reason is now measured: the kernel is latency bound, not tensor bound, and
+   concurrency is what it lacks (6.1).
 2. **The DiT row kernels** (473 ms, 14.4 % of the stage) are at 542 GB/s on a 546 GB/s part, so
    they can only be removed, not tuned: `swiglu_quantize` would fold into the `w12` GEMM epilogue
    if the packed `w12` rows were interleaved as `[g0..g63, u0..u63, ...]` so a 64x128 tile holds
@@ -230,7 +226,77 @@ tensor ceiling. Three items are still visibly below their ceiling and are the ne
    with only one output-channel tile, so `ceil(OC/TM) = 1` and the grid has no second dimension to
    fill a wave with.
 
-### 6.1 Audited and not pursued
+### 6.1 Mid-block attention: the key block is 128 and the key range is split 8 ways
+
+`kernel_vae_mid_attn` runs one head of `d = 384` over the `64x64 = 4096` latent positions of a tile,
+i.e. 25.8 GFLOP per call, and it was the one kernel an entire class below its ceiling (12.5 TF/s
+against 52 TF/s for the DiT's flash attention). Two things were wrong with it, both measured with an
+isolated in-process bench that alternates the variants inside one command stream (so drift hits every
+arm equally; the absolute milliseconds move by up to 1.7x between sessions, the ratios do not):
+
+| variant, N = 4096, C = 384 | kernel | merge | total | vs shipped |
+|---|---:|---:|---:|---:|
+| `BK = 64`, 128 threadgroups (shipped) | 3.602 ms | | 3.602 ms | 1.00x |
+| `BK = 64`, split 2 | 3.356 | 0.036 | 3.392 | 1.06x |
+| `BK = 64`, split 4 | 3.156 | 0.050 | 3.206 | 1.12x |
+| `BK = 64`, split 8 | 2.946 | 0.112 | 3.058 | 1.18x |
+| `BK = 128`, no split | 2.499 | | 2.499 | 1.44x |
+| `BK = 128`, split 4 | 2.244 | 0.050 | 2.294 | 1.57x |
+| **`BK = 128`, split 8** | **2.118** | **0.112** | **2.230** | **1.62x** |
+| `BK = 128`, split 16 | 2.296 | 0.240 | 2.536 | 1.42x |
+
+**Why the key block matters.** The kernel pays a fixed cost per key block that is not proportional
+to the keys: one F32 score staging through threadgroup memory, three threadgroup barriers, the
+384-wide PV rescale (48 registers per thread) and six accumulator round trips through the
+cooperative tensor. At `BK = 64` those 64 blocks are a third of the call. `BK = 128` halves the
+block count and is the widest block that still fits `sp` (F32, 16 KB) and `sph` (F16, 8 KB) inside
+the 32 KB threadgroup limit, which is why 192 and 256 are not available with an F32 score tile.
+
+**Why the split matters, and why it is not wave quantization.** The kernel is latency bound: a
+single threadgroup of 256 threads runs at 160 GF/s, only 10 % of one core's tensor rate, because
+per key block it chains `op_s` into a barrier into a scalar softmax into a barrier into six
+dependent P*V matmuls. Measured concurrency: 1, 2, 4, 8, 20, 40, 64 threadgroups all take the same
+1.26 ms (so the machine runs at least 64 of them at once and each is stalled most of the time), and
+80 threadgroups take 2.26 ms. Adding threadgroups up to that point is free, and 128 already sits
+past it, so the fix is to give every core *more* independent threadgroups to interleave, not fewer:
+splitting the key range 8 ways takes the launch from 128 to 1024 threadgroups, each 4 key blocks
+long. Split 16 overshoots (2048 threadgroups, the merge doubles to 0.24 ms) and is slower than 8.
+The merge itself is exact in F32 (unscaled partials plus `exp2(m_s - M)` weights) and costs 3 to 5 %
+of the call.
+
+**In the pipeline** (`VOSR_PROFILE=all`, 4K, 81 tiles, per call):
+
+| | min | mean |
+|---|---:|---:|
+| decode, `BK = 64` | 3.479 ms | 5.944 ms |
+| decode, `BK = 128`, split 8 + merge | 1.843 + 0.156 | 3.538 + 0.215 |
+| encode, `BK = 64` | 1.988 ms | 5.357 ms |
+| encode, `BK = 128`, split 8 + merge | 1.163 + 0.129 | 3.061 + 0.215 |
+
+That is 1.74x / 1.54x on the minima and 1.58x / 1.64x on the means, i.e. 19.6 TF/s. The remaining
+gap to the DiT's 52 TF/s is the `d = 384` register budget: a threadgroup can only hold 32 queries
+worth of output accumulator at 256 threads, so the six P*V matmuls are `32x64x128` tiles with eight
+simdgroups, and every key block still walks the accumulators out of and back into the cooperative
+tensor to rescale them.
+
+**Output parity.** This is the first change in this file that is not bit identical: the online
+softmax partitions 128 keys per block and each split keeps its own running max, so the F16 rounding
+of `P` differs and the pipeline output moves. Measured against the previous build: 2K
+(`1024 -> 2048`) **PSNR 50.44 dB, max |diff| 56, 12.7 % of samples differ, mean |diff| 0.18/255**;
+512x512 **PSNR 48.24 dB, max 70, 23.0 % differ, mean 0.30/255**.
+
+That number is the pipeline's own noise floor, not a quality loss, and the control is the reason to
+believe it: **perturbing the input noise by one ULP (1.19e-7 relative) moves the output to PSNR
+48.66 dB, max 69, 22.4 % of samples, mean 0.29/255** on the same 512x512 input. Any 1-ULP change
+anywhere upstream of the W8A8 DiT lands in the same place, because the INT8 ConvRot activation
+quantizer is a step function: an activation that sits within an ULP of a code boundary flips its
+int8 code and the GEMM output jumps by a full quantization step. So the 48 to 50 dB figure measures
+the discontinuity of the quantized pipeline, not the size of the attention change, and it is
+smaller than the 49.11 dB the INT8 pack itself trades against FP32. `vae_enc_latent` moves by
+`max 9.7e-5`, `mean 2.5e-6` (4.7e-5 relative), which is the direct, model-level statement of the
+change.
+
+### 6.2 Audited and not pursued
 
 * **Command-buffer bubbles.** After 5.1/5.2 the pipeline is GPU-bound: at 8K the accounting shows
   27950 ms of GPU execution against 297 ms of host work and 132 ms of driver submission, i.e.
@@ -258,3 +324,4 @@ tensor ceiling. Three items are still visibly below their ceiling and are the ne
 3. **Larger FlashAttention tiles (`BK = 64/128`, `BQ = 128`)**: Measured 4.4% slower due to register pressure from larger score/probability fragments.
 4. **3x3 Tensor Conv `128x64` vs `96x64` and Grid Swizzling**: `96x64` beats `128x64` on every VAE shape (including `OC = 384` where both divide evenly), and spatial/channel grid swizzling on `conv2d_tensor_3x3` measured neutral (0.97-1.00x) because the kernel is tensor-pipe bound, not input-cache bound.
 5. **`vImage` + `vDSP` for `u8 <-> f32` image load**: Measured 2.8x slower than the single-pass vectorized loop (`12.9 vs 4.6 ms` at 4K) due to multiple streaming passes.
+6. **Mid-attention threadgroup shapes on the way to 6.1** (isolated bench, ratios within one process): 512 threads with a 64-query tile is 1.37x slower than the shipped shape (`3.287` vs `2.398` ms at `BK = 64`), because a second simdgroup-scope resident threadgroup hides more stall than the wider group removes; 16 queries on 128 threads (2x the threadgroups, half the work each) is 1.58x slower; `BK = 32` is 1.58x slower; `BK = 192` and `BK = 256` do not build (an F32 score tile plus an F16 P tile exceeds the 32 KB threadgroup limit, `MTLDevice.maxThreadgroupMemoryLength` is 32768 on this part); a 16-way split is 1.14x slower than 8-way.
