@@ -51,6 +51,10 @@ struct KArgsVaeConv2d {
     int has_bias;
     int has_residual;
     int clamp_m1_p1;
+    int w_row;       // weight row stride in elements, 0 = IC (see src/vosr_model.h)
+    int apply_relu;  // relu between the residual add and the store
+    float out_scale; // affine epilogue, 0 disables it
+    float out_shift;
 };
 
 struct KArgsVaeNormPad {
@@ -70,6 +74,16 @@ struct KArgsVaeAttn {
     float scale; // rsqrt(C)
     int pad0;
 };
+
+// Store epilogue shared by the conv kernels: residual add (done by the caller), ReLU, then the
+// optional affine and clamp.  LightTAE's mem-blocks fuse their activation here, and its last conv
+// maps [0,1] to [-1,1] through out_scale / out_shift.
+static inline float vae_conv_epilogue(constant KArgsVaeConv2d & p, float v) {
+    if (p.apply_relu) v = max(v, 0.0f);
+    if (p.out_scale != 0.0f) v = v * p.out_scale + p.out_shift;
+    if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
+    return v;
+}
 
 // ---------------------------------------------------------------------------------------------
 // RMSNorm2D (+ SiLU) with zero padding:  F.normalize(x, dim=1, eps=1e-12) * sqrt(C) * gamma
@@ -311,6 +325,7 @@ kernel void kernel_vae_conv2d_tensor_3x3(
     const int tm = min(int(TM), p.OC - oc0);
     const int tn = min(int(TN), p.OW - ow0);
     const ulong oplane = ulong(p.OH) * p.OW;
+    const int wrow = p.w_row != 0 ? p.w_row : p.IC;
 
     constexpr auto desc = matmul2d_descriptor(TM, TN, NK, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
@@ -328,8 +343,8 @@ kernel void kernel_vae_conv2d_tensor_3x3(
     for (int ky = 0; ky < p.KH; ++ky) {
         for (int kx = 0; kx < p.KW; ++kx) {
             const int tap = ky * p.KW + kx;
-            auto ta = thalf((device half *) wt + (ulong(tap) * p.OC + oc0) * p.IC,
-                            dextents<int32_t, 2>(p.IC, tm), array<int32_t, 2>({1, p.IC}));
+            auto ta = thalf((device half *) wt + (ulong(tap) * p.OC + oc0) * ulong(wrow),
+                            dextents<int32_t, 2>(p.IC, tm), array<int32_t, 2>({1, wrow}));
             const int poly = (ky & 1) * 2 + (kx & 1);
             const int sy = ky >> 1;
             const int sx = kx >> 1;
@@ -357,8 +372,7 @@ kernel void kernel_vae_conv2d_tensor_3x3(
         float value = acc[i];
         if (p.has_bias) value += bias[oc];
         if (p.has_residual) value += float(residual[idx]);
-        if (p.clamp_m1_p1) value = clamp(value, -1.0f, 1.0f);
-        dst[idx] = (AT) value;
+        dst[idx] = (AT) vae_conv_epilogue(p, value);
     }
 }
 
@@ -427,8 +441,7 @@ static inline void vae_conv2d_ic3_all_oc(
                                   : (ulong(oc) * oplane + pix);
             float v = acc[j];
             if (p.has_residual) v += float(residual[idx]);
-            if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
-            dst[idx] = (AT) v;
+            dst[idx] = (AT) vae_conv_epilogue(p, v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   // before the next chunk re-stages sw
     }
@@ -479,8 +492,7 @@ static inline void vae_conv2d_oc3_all_ic(
         const ulong idx = ulong(j) * oplane + pix;
         float v = acc[j];
         if (p.has_residual) v += float(residual[idx]);
-        if (p.clamp_m1_p1) v = clamp(v, -1.0f, 1.0f);
-        dst[idx] = (AT) v;
+        dst[idx] = (AT) vae_conv_epilogue(p, v);
     }
 }
 
@@ -563,8 +575,7 @@ kernel void kernel_vae_conv2d_small_oc(
     const ulong out_idx = DCL ? (ulong(oh) * p.OW + ulong(ow)) * ulong(p.OC) + ulong(oc)
                               : ulong(oc) * oplane + ulong(oh) * p.OW + ow;
     if (p.has_residual) acc += float(residual[out_idx]);
-    if (p.clamp_m1_p1) acc = clamp(acc, -1.0f, 1.0f);
-    dst[out_idx] = acc;
+    dst[out_idx] = vae_conv_epilogue(p, acc);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,6 +664,235 @@ kernel void kernel_vae_conv2d_1x1_small_cl(
         if (p.has_residual) acc += float(residual[ulong(px) * p.OC + oc]);
         if (p.clamp_m1_p1) acc = clamp(acc, -1.0f, 1.0f);
         dcol[oc] = (DT) acc;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// LightTAE (taew2_1_v2, Apache-2.0) stages that are not plain 3x3 / 1x1 convolutions.
+//
+// The tiny autoencoder is a TAEHV: its mem-blocks carry a temporal memory and its decoder grows
+// time as well as space.  VOSR runs it at T = 1, where the whole temporal structure collapses into
+// the plan verified bit-exactly against PyTorch in FP32 (max abs diff 0.0):
+//
+//   * a mem-block at T = 1 has a zero past plane, so conv.0 reads the first half of its packed
+//     input-channel rows (`p.w_row` = 2 n_in, `p.IC` = n_in);
+//   * the encoder's first TPool pools two identical frames, so its two time taps are folded into
+//     one 64 -> 64 matrix at pack time;
+//   * the decoder's TGrow blocks duplicate a frame into two, each through its own half of the 1x1
+//     matrix, and the last one only needs the frame that survives `frames_to_trim = 3`.
+//
+// The two frames the decoder does carry at 1/2 resolution are two separate planes; a mem-block's
+// frame 1 reads cat([current, past]) as one 2 C channel plane (`kernel_lt_catpad`).
+//
+// Every kernel here works on a 4-channel word per thread, so its source read and its store are
+// contiguous: the inter-layer planes are channel last, exactly like the Qwen path's.
+// ---------------------------------------------------------------------------------------------
+
+static inline float4 lt_ld4(device const half * p) { return float4(*((device const half4 *) p)); }
+static inline float4 lt_ld4(device const float * p) { return *((device const float4 *) p); }
+static inline void lt_st4(device half * p, float4 v) { *((device half4 *) p) = half4(v); }
+static inline void lt_st4(device float * p, float4 v) { *((device float4 *) p) = v; }
+
+// Zero pad [H][W][CT] ACT -> [PH][PW][CT] F16.  Grid (ceil(PW * CT/4 / 256), PH, 1).
+template <typename ACT, int CT>
+kernel void kernel_lt_pad(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * aux [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int py = int(gid.y);
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= PW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    device half * drow = dst + ((ulong(py) * PW + ulong(x)) * CT) + cv * 4;
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        *((device half4 *) drow) = half4(0.0h);
+        return;
+    }
+    const float4 s4 = lt_ld4(src + ((ulong(y) * p.W + ulong(sx)) * CT) + cv * 4);
+    *((device half4 *) drow) = half4(s4);
+}
+
+// 2x nearest upsample of a plane, no border: [H][W][CT] -> [2H][2W][CT].
+// Grid (ceil(2W * CT/4 / 256), 2H, 1).  The decoder upsamples first and runs its TGrow 1x1
+// convolution on the bigger plane, so this one must not pad.
+template <typename ACT, int CT>
+kernel void kernel_lt_up2x(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * aux [[buffer(2)]],
+        device ACT * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int PW = 2 * p.W;
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= PW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    const int row = int(gid.y);
+    const float4 s4 = lt_ld4(src + ((ulong(row >> 1) * p.W + ulong(x >> 1)) * CT) + cv * 4);
+    lt_st4(dst + ((ulong(row) * PW + ulong(x)) * CT) + cv * 4, s4);
+}
+
+// Two planes side by side along the channel axis: [H][W][CT] x 2 -> [H][W][2CT] ACT.  This is what
+// a TPool over two live frames multiplies (encoder.7): one 1x1 convolution of 2 C -> C instead of
+// two dispatches and an accumulator.  Grid (ceil(W * CT/4 / 256), H, 1).
+template <typename ACT, int CT>
+kernel void kernel_lt_cat(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * a [[buffer(1)]],
+        device const ACT * b [[buffer(2)]],
+        device ACT * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= p.W * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    const ulong px = ulong(int(gid.y)) * p.W + ulong(x);
+    const ulong toff = px * ulong(2 * CT) + cv * 4;
+    lt_st4(dst + toff, lt_ld4(a + px * ulong(CT) + cv * 4));
+    lt_st4(dst + toff + CT, lt_ld4(b + px * ulong(CT) + cv * 4));
+}
+
+// cat + zero pad, into the F16 conv-input plane: [H][W][CT] x 2 -> [PH][PW][2CT] F16, pixel =
+// [current | past].  A mem-block frame 1 at T = 2 is the only reader (both the encoder's blocks 4..6
+// and the decoder's 15..17); frame 0 has a zero past plane and uses kernel_lt_pad with p.w_row.
+// Grid (ceil(PW * CT/4 / 256), PH, 1).
+template <typename ACT, int CT>
+kernel void kernel_lt_catpad(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * cur [[buffer(1)]],
+        device const ACT * past [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int py = int(gid.y);
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= PW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    device half * drow = dst + ((ulong(py) * PW + ulong(x)) * (2 * CT)) + cv * 4;
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        *((device half4 *) drow) = half4(0.0h);
+        *((device half4 *) (drow + CT)) = half4(0.0h);
+        return;
+    }
+    const ulong soff = (ulong(y) * p.W + ulong(sx)) * CT + cv * 4;
+    *((device half4 *) drow) = half4(lt_ld4(cur + soff));
+    *((device half4 *) (drow + CT)) = half4(lt_ld4(past + soff));
+}
+
+// Stride-2 zero-pad gather with the convolution's symmetric padding: the phase plane poly holds
+// source (2 ry - 1 + (poly >> 1), 2 x - 1 + (poly & 1)), so reading phase (ky & 1) * 2 + (kx & 1)
+// at (oh + (ky >> 1), ow + (kx >> 1)) is the tap (2 oh + ky - 1, 2 ow + kx - 1) that a torch
+// `Conv2d(padding = 1, stride = 2)` reads.  The Qwen path's kernel_vae_poly2_cl has no -1 there
+// because its downsampler pads on the bottom right only.  Layout [4][SH][SW][CT] F16 with
+// SH = (H >> 1) + 1.  Grid (ceil(SW * CT/4 / 256), SH * 4, 1).
+template <typename ACT, int CT>
+kernel void kernel_lt_poly2(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const ACT * src [[buffer(1)]],
+        device const float * aux [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int SH = (p.H >> 1) + 1;
+    const int SW = (p.W >> 1) + 1;
+    const int ry = int(gid.y) >> 2;
+    const int poly = int(gid.y) & 3;
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= SW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    device half * drow = dst + (((ulong(poly) * SH + ulong(ry)) * SW + ulong(x)) * CT) + cv * 4;
+    const int sy = 2 * ry - 1 + (poly >> 1);
+    const int sx = 2 * x - 1 + (poly & 1);
+    if (sy < 0 || sy >= p.H || sx < 0 || sx >= p.W) {
+        *((device half4 *) drow) = half4(0.0h);
+        return;
+    }
+    const float4 s4 = lt_ld4(src + ((ulong(sy) * p.W + ulong(sx)) * CT) + cv * 4);
+    *((device half4 *) drow) = half4(s4);
+}
+
+// Decoder input: planar F32 latents [CT][H][W] -> z * std + mean -> tanh(z / 3) * 3 ->
+// padded F16 [PH][PW][CT], with the Wan 2.1 latent statistics read straight from the checkpoint.
+// Grid (ceil(PW * CT/4 / 256), PH, 1).
+template <int CT>
+kernel void kernel_lt_dec_in(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device const float * mean [[buffer(2)]],
+        device const float * std [[buffer(3)]],
+        device half * dst [[buffer(4)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int NV = CT / 4;
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int py = int(gid.y);
+    const int v = int(gid.x) * 256 + int(tid);
+    if (v >= PW * NV) return;
+    const int x = v / NV;
+    const int cv = v - x * NV;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    device half * drow = dst + ((ulong(py) * PW + ulong(x)) * CT) + cv * 4;
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        *((device half4 *) drow) = half4(0.0h);
+        return;
+    }
+    const float4 m4 = *((device const float4 *) (mean + cv * 4));
+    const float4 s4 = *((device const float4 *) (std + cv * 4));
+    const ulong splane = ulong(p.H) * p.W;
+    const float4 raw = float4(src[(ulong(cv * 4 + 0) * splane) + ulong(y) * p.W + ulong(sx)],
+                              src[(ulong(cv * 4 + 1) * splane) + ulong(y) * p.W + ulong(sx)],
+                              src[(ulong(cv * 4 + 2) * splane) + ulong(y) * p.W + ulong(sx)],
+                              src[(ulong(cv * 4 + 3) * splane) + ulong(y) * p.W + ulong(sx)]);
+    const float4 z = raw * s4 + m4;
+    *((device half4 *) drow) = half4(tanh(z / 3.0f) * 3.0f);
+}
+
+// Encoder input: planar F32 rgb [CT][H][W] in [-1,1] -> clamp((x + 1) / 2, 0, 1) ->
+// padded F16 [PH][PW][CT].  Grid (ceil(PW / 256), PH, 1), one thread per pixel.
+template <int CT>
+kernel void kernel_lt_enc_in(
+        constant KArgsVaeNormPad & p [[buffer(0)]],
+        device const float * src [[buffer(1)]],
+        device const float * aux [[buffer(2)]],
+        device half * dst [[buffer(3)]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const int PW = p.W + p.pad_left + p.pad_right;
+    const int py = int(gid.y);
+    const int x = int(gid.x) * 256 + int(tid);
+    if (x >= PW) return;
+    const int y = py - p.pad_top;
+    const int sx = x - p.pad_left;
+    device half * drow = dst + (ulong(py) * PW + ulong(x)) * CT;
+    if (y < 0 || y >= p.H || sx < 0 || sx >= p.W) {
+        for (int c = 0; c < CT; ++c) drow[c] = 0.0h;
+        return;
+    }
+    const ulong splane = ulong(p.H) * p.W;
+    const ulong o = ulong(y) * p.W + ulong(sx);
+    for (int c = 0; c < CT; ++c) {
+        const float v = clamp((src[ulong(c) * splane + o] + 1.0f) * 0.5f, 0.0f, 1.0f);
+        drow[c] = (half) v;
     }
 }
 
@@ -1450,6 +1690,18 @@ template [[host_name("kernel_vae_conv2d_tensor_3x3_128x64_" SUF)]]              
     kernel void kernel_vae_conv2d_tensor_3x3<128, 64, 32, 4, ACT, 1>(constant KArgsVaeConv2d &,   \
         device const half *, device const half *, device ACT *, device const float *,              \
         device const ACT *, uint3);                                                                \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_64x64_" SUF)]]                                \
+    kernel void kernel_vae_conv2d_tensor_3x3<64, 64, 32, 4, ACT, 1>(constant KArgsVaeConv2d &,    \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_64x64_k16_" SUF)]]                            \
+    kernel void kernel_vae_conv2d_tensor_3x3<64, 64, 16, 4, ACT, 1>(constant KArgsVaeConv2d &,    \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
+template [[host_name("kernel_vae_conv2d_tensor_3x3_128x64_k16_" SUF)]]                           \
+    kernel void kernel_vae_conv2d_tensor_3x3<128, 64, 16, 4, ACT, 1>(constant KArgsVaeConv2d &,   \
+        device const half *, device const half *, device ACT *, device const float *,              \
+        device const ACT *, uint3);                                                                \
 /* conv_in (IC = 3) with a channel-last destination */                                             \
 template [[host_name("kernel_vae_conv2d_small_oc_cl_" SUF)]]                                     \
     kernel void kernel_vae_conv2d_small_oc<ACT, 1>(constant KArgsVaeConv2d &,                     \
@@ -1474,10 +1726,46 @@ template [[host_name("kernel_vae_mid_attn_split_" SUF)]]                        
         device float *, device float *, uint3, ushort);                                           \
 template [[host_name("kernel_vae_mid_attn_merge_" SUF)]]                                         \
     kernel void kernel_vae_mid_attn_merge<ACT, ATTN_SPLIT>(constant KArgsVaeAttn &,               \
-        device const float *, device const float *, device ACT *, uint, ushort);
+        device const float *, device const float *, device ACT *, uint, ushort);                   \
+/* LightTAE: pad, 2x nearest upsample, two-plane concat (plain and padded), stride-2 gather */      \
+template [[host_name("kernel_lt_pad_" SUF "_64")]]                                              \
+    kernel void kernel_lt_pad<ACT, 64>(constant KArgsVaeNormPad &, device const ACT *,            \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_lt_pad_" SUF "_128")]]                                             \
+    kernel void kernel_lt_pad<ACT, 128>(constant KArgsVaeNormPad &, device const ACT *,           \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_lt_pad_" SUF "_256")]]                                             \
+    kernel void kernel_lt_pad<ACT, 256>(constant KArgsVaeNormPad &, device const ACT *,           \
+        device const float *, device half *, uint2, ushort);                                       \
+template [[host_name("kernel_lt_up2x_" SUF "_64")]]                                             \
+    kernel void kernel_lt_up2x<ACT, 64>(constant KArgsVaeNormPad &, device const ACT *,           \
+        device const float *, device ACT *, uint2, ushort);                                        \
+template [[host_name("kernel_lt_up2x_" SUF "_128")]]                                            \
+    kernel void kernel_lt_up2x<ACT, 128>(constant KArgsVaeNormPad &, device const ACT *,          \
+        device const float *, device ACT *, uint2, ushort);                                        \
+template [[host_name("kernel_lt_up2x_" SUF "_256")]]                                            \
+    kernel void kernel_lt_up2x<ACT, 256>(constant KArgsVaeNormPad &, device const ACT *,          \
+        device const float *, device ACT *, uint2, ushort);                                        \
+template [[host_name("kernel_lt_cat_" SUF)]]                                                    \
+    kernel void kernel_lt_cat<ACT, 64>(constant KArgsVaeNormPad &, device const ACT *,            \
+        device const ACT *, device ACT *, uint2, ushort);                                          \
+template [[host_name("kernel_lt_catpad_" SUF)]]                                                 \
+    kernel void kernel_lt_catpad<ACT, 64>(constant KArgsVaeNormPad &, device const ACT *,         \
+        device const ACT *, device half *, uint2, ushort);                                         \
+template [[host_name("kernel_lt_poly2_" SUF)]]                                                  \
+    kernel void kernel_lt_poly2<ACT, 64>(constant KArgsVaeNormPad &, device const ACT *,          \
+        device const float *, device half *, uint2, ushort);
 
 VAE_ACT_INST("f32", float)
 VAE_ACT_INST("f16", half)
+
+// LightTAE input stages (the destination is always F16, the source planar F32).
+template [[host_name("kernel_lt_enc_in_3")]]
+    kernel void kernel_lt_enc_in<3>(constant KArgsVaeNormPad &, device const float *,
+        device const float *, device half *, uint2, ushort);
+template [[host_name("kernel_lt_dec_in_16")]]
+    kernel void kernel_lt_dec_in<16>(constant KArgsVaeNormPad &, device const float *,
+        device const float *, device const float *, device half *, uint2, ushort);
 
 // Planar-destination instantiations: the two conv_out kernels, whose result the tile accumulator
 // reads in planes.

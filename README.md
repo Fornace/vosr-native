@@ -1,6 +1,6 @@
 # vosr-native
 
-Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution engine for **VOSR 2.0 1.4B** (Qwen-Image 2D VAE + 18-block DINOv2-L/14 + 36-block LightningDiT 1.4B + dual-tree wavelet colour fix) on Apple Silicon.
+Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution engine for **VOSR 2.0 1.4B** (Qwen-Image 2D VAE or LightTAE taew2_1_v2 + 18-block DINOv2-L/14 + 36-block LightningDiT 1.4B + dual-tree wavelet colour fix) on Apple Silicon.
 
 ## Homes
 
@@ -31,11 +31,12 @@ Native C++17 / Objective-C++ and macOS 27.2 Metal 4.1 one-step super-resolution 
 ```
 LQ image
   -> bicubic resize (PIL BICUBIC semantics)                         kernel_bicubic_resize_rgb
-  -> Qwen-Image 2D VAE encode, tiled          lq_latent  16ch     vae_ops.metal
+  -> VAE encode, tiled                        lq_latent  16ch     vae_ops.metal
+     (Qwen-Image 2D VAE or LightTAE, whichever the checkpoint carries)
   -> DINOv2-L/14 blocks 0..17 + layer_norm + mlp_ca   z_ca 1536   dit_attn.metal, convrot_gemm.metal
   -> LightningDiT 1.4B, one step at t=1, tiled        u          convrot_gemm.metal, dit_attn.metal
   -> z = lq_latent - u
-  -> Qwen-Image 2D VAE decode, tiled          RGB [-1,1]        vae_ops.metal
+  -> VAE decode, tiled                        RGB [-1,1]        vae_ops.metal
   -> wavelet colour fix (dual tree lifting)   RGB [0,1]          vae_ops.metal
   -> PNG / JPG
 ```
@@ -183,6 +184,7 @@ Per-stage timings, milliseconds (uncontended multi-image GPU lock run):
 | `shaders/convrot_gemm.metal` | branchless H256 quantize, fused norm/swiglu, swizzled tensor GEMMs |
 | `tools/main.mm` | CLI entry point |
 | `scripts/export_vosr_weights.py` | FP64 algebraic pre-folder and ConvRot W8A8 / FP16 safetensors packer |
+| `scripts/pack_lighttae_into_vosr.py` | LightTAE (taew2_1_v2) repacker: full-VAE checkpoint -> `lighttae_dec` / `lighttae_both` variants |
 | `scripts/eval_quant_quality.py` | FP32 reference pipeline, parity tap dumper, and quantization evaluator |
 | `scripts/bench_and_verify.py` | end-to-end 512 parity + 2K/4K benchmark and visual verification suite |
 | `build/test_ref/` | parity contract (`README.md`) and JSON receipts (`benchmark_report.json`, `quant_eval.json`, `export_report.json`, `tile_overlap_77_vs_96.json`) |

@@ -87,6 +87,15 @@ struct KArgsVaeConv2d {
     int32_t has_bias;
     int32_t has_residual;
     int32_t clamp_m1_p1;
+    // Weight row stride in elements, 0 = IC.  A mem-block that runs at T = 1 has a zero past plane,
+    // so its conv.0 reads only the first n_in input channels of a [OC][2 n_in] packed matrix: the
+    // row stride stays 2 n_in and IC is the half that is actually multiplied.
+    int32_t w_row;
+    int32_t apply_relu;
+    // Affine epilogue before the clamp, used by LightTAE's last conv ([-1,1] = 2 * [0,1] - 1).
+    // 0 disables it, so every existing call site keeps its exact behaviour.
+    float out_scale;
+    float out_shift;
 };
 
 struct KArgsVaeNormPad {

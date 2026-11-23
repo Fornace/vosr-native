@@ -371,3 +371,77 @@ gain 1.5 %, which is inside the tail it already has.
 5. **`vImage` + `vDSP` for `u8 <-> f32` image load**: Measured 2.8x slower than the single-pass vectorized loop (`12.9 vs 4.6 ms` at 4K) due to multiple streaming passes.
 6. **`TN = 32` tensor conv for the small latent stages** (isolated bench): 1.06x *slower* at the `64x64` latent shape (`0.3595` vs `0.3401` ms), 1.17x slower at 4x the work and 1.07x slower on `512x512`, because the per-threadgroup efficiency loss from halving the spatial tile is larger than the last-wave tail it removes. `96x64` stays the shape for every VAE conv.
 7. **Mid-attention threadgroup shapes on the way to 6.1** (isolated bench, ratios within one process): 512 threads with a 64-query tile is 1.37x slower than the shipped shape (`3.287` vs `2.398` ms at `BK = 64`), because a second simdgroup-scope resident threadgroup hides more stall than the wider group removes; 16 queries on 128 threads (2x the threadgroups, half the work each) is 1.58x slower; `BK = 32` is 1.58x slower; `BK = 192` and `BK = 256` do not build (an F32 score tile plus an F16 P tile exceeds the 32 KB threadgroup limit, `MTLDevice.maxThreadgroupMemoryLength` is 32768 on this part); a 16-way split is 1.14x slower than 8-way.
+
+## 7. LightTAE (taew2_1_v2) VAE: replacing the Qwen-Image 2D VAE encoder and decoder
+
+The full Qwen-Image 2D VAE is a 384-channel encoder/decoder with a mid-block attention.  LightTAE
+(`lighttaew2_1_v2.safetensors`, Apache-2.0, 128 tensors, 11.3 M parameters, 43.2 MB FP32) is a
+TAEHV tiny autoencoder for the same 8x spatial, 16-channel Wan 2.1 latent, and both halves are now
+native Metal 4.1 paths selected by the checkpoint (`lighttae.*` tensors), sharing the tile grid,
+the gaussian blend and the streaming band sink of the full VAE.
+
+### 7.1 The T = 1 plan (bit-exact against `taehv.py`)
+
+VOSR decodes one latent, so every temporal construct collapses.  Each step below was verified
+against `TAEHV.decode_video` / `encode_video` in FP32 on the real 1024 px VOSR dump
+(`max_abs_diff` of the whole decode: **0.0**; encode: **2.6e-6**, from the one folded pool):
+
+| step | what it saves |
+| --- | --- |
+| mem-block `conv.0` at T = 1 reads the first `n_in` of its packed `2 n_in` input rows (`KArgsVaeConv2d.w_row`) | halves that convolution's FLOPs (12 of the graph's mem-block conv.0s run at T = 1) |
+| encoder TPool over four identical frames is folded to one 64 -> 64 matrix at pack time | one 1x1 conv instead of two taps |
+| encoder TPool over the two frames that differ runs as one 128 -> 64 conv on the frame pair | one dispatch instead of two plus an accumulator |
+| decoder TGrow(128, 2) writes its two frames as two 1x1 dispatches of 128 output rows, straight into the frame planes | no 256-channel output plane and no channel-split kernel |
+| `frames_to_trim = 3` keeps only frame 3 of the decoder's four, which is `W[64:128]` of frame 1 | the full-resolution stage runs one frame: the 512 px `conv 64 -> 64` and `conv 64 -> 3` instead of four frames |
+| decoder input applies `z * std + mean` and `Clamp(x) = tanh(x / 3) * 3` inside the pad kernel | one elementwise pass less |
+| decoder output maps `[0,1]` to `[-1,1]` in the tensor-op epilogue (`out_scale = 2`, `out_shift = -1`) | one elementwise pass less |
+
+Rejected: `decoder_time_upscale = (False, False, False)`, which drops the temporal structure the
+checkpoint was trained with (27.85 dB against the full VAE decode against 34.47 dB for the plan
+above; measured before this port, on the same dump).
+
+### 7.2 Numerical parity (Metal 4.1 vs PyTorch FP32, real VOSR tensors)
+
+A `--vae-tile-size 0` run dumps what it consumed and produced, so both halves are compared on the
+pipeline's own data (`scripts/`-independent reference in
+`/Users/ffrappo/works/scratch/lightvae-eval/native/`):
+
+| tensor | PSNR vs PyTorch FP32 | worst \|diff\| |
+| --- | --- | --- |
+| `vae_enc_latent` (LightTAE encoder, z units) | **74.70 dB** | 3.5e-2 (peak 5.77) |
+| `vae_dec_rgb` (LightTAE decoder, `[-1,1]` planes) | **64.35 dB** | 6.0e-3 |
+| `vae_dec_rgb` against the F16-weight/F16-plane PyTorch analogue | 65.66 dB | 5.4e-3 |
+
+The 50 dB bar is passed with 14 dB of margin on the decoder; what remains is the F16 storage of the
+inter-layer planes (65.03 dB on its own) and the F16 weights (68.73 dB on their own).
+
+### 7.3 Speed and quality (M5 Max, GPU lock, `--warmup` second pass)
+
+| checkpoint | VAE encode | VAE decode | stage total | wall | file |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1024x1024, 512 px tiles (9 tiles) | | | | | |
+| `vosr2_w8a8_convrot` (full VAE) | 138.4 | 221.3 | 797.0 | 826.8 | 1792.5 MB |
+| `..._lighttae_dec` (full encoder + LightTAE decoder) | 137.9 | **64.1** | 644.4 | 679.3 | 1761.6 MB |
+| `..._lighttae_both` (LightTAE both halves) | **39.7** | **62.7** | 541.4 | 572.2 | 1726.0 MB |
+| 4096x4096, 512 px tiles (81 tiles) | | | | | |
+| `vosr2_w8a8_convrot` (full VAE) | 1253.9 | 2320.1 | 7737.3 | 8129.2 | |
+| `..._lighttae_dec` | 1409.4 | **639.5** | 6341.0 | 6737.6 | |
+| `..._lighttae_both` | **359.8** | **650.1** | 5372.2 | 5773.7 | |
+
+Against the full VAE that is **3.5x on the decoder** (3.6x at 4K) and **3.5x on the encoder**.  Against the
+decoded baseline (final 8-bit output, 1024 px): `lighttae_dec` 35.22 dB PSNR / 0.9688 SSIM /
+1.69 MAE per 255, `lighttae_both` 34.44 dB / 0.9659 / 1.82 (they differ from each other by 41.72 dB).
+The 512 px tile grid and one 1024 px tile agree to 55.30 dB / 0.17 MAE, i.e. the gaussian blend and
+nothing else: the mem-block state is per tile and never crosses a tile boundary.
+Labelled 2x crops of the three outputs:
+`/Users/ffrappo/works/scratch/lightvae-eval/e2e/compare-vosr-metal-e2e.png`.
+
+The per-dispatch profile (`VOSR_PROFILE=all`, 1024 px, 9 tiles) sums to 88.3 ms of kernel time in
+`vae_decode` and 79.8 ms in `vae_encode`, of which the 3x3 tensor convs are 71.6 / 61.7 ms and the
+plane pads, the 2x upsample, the two-plane concat and the stride-2 gather are 9.9 / 8.5 ms.  The
+plan's own arithmetic at 512 px tiles is 246.7 GFLOP per tile for the decoder and 127 GFLOP per
+tile for the encoder, i.e. 33.9 TF/s and 14.4 TF/s against the 48-56 TF/s this GPU measures on the
+3x3 tensor shape (section 6).  The decoder sits at two thirds of that ceiling because the deep
+stages dispatch 256-1024 threadgroup grids serially inside one tile; the encoder is lower because
+its 64-channel 3x3 convs are the small-K shapes.  Both would move with stage-major (all tiles at
+once) dispatch, which is the next architectural step, not a kernel step.

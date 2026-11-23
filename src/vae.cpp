@@ -830,6 +830,610 @@ void decode_tile(gpu::Device& dev, const SafetensorsFile& w, VaeScratch& s, int 
               s.out.as<float>(), 1, 0);
 }
 
+// ---------------------------------------------------------------------------
+// LightTAE (taew2_1_v2, Apache-2.0) encoder and decoder: the T = 1 plan.
+//
+// The checkpoint detects itself: `lighttae.dec.1.weight` present runs this path, `vae.decoder.*`
+// present runs the Qwen-Image 2D VAE path above.  Both halves are driven by the same tile grid,
+// gaussian blending and band sink as the full VAE, so the pipeline is unchanged.
+//
+// The reference is TAEHV at T = 1 (taehv.py, `decoder_time_upscale = (False, True, True)`), whose
+// temporal structure collapses as follows (verified bit-exact in FP32 against PyTorch, and to
+// 65 dB (decode) / 2.9e-3 latent units (encode) with the F16 weights and planes this path runs):
+//
+//   * a mem-block at T = 1 sees a zero past plane, so its conv.0 multiplies only the first half of
+//     its packed input rows (w_row = 2 n_in, IC = n_in): half the FLOPs, identical values.
+//   * the decoder duplicates a frame in time at each TGrow, through the two halves of its 1x1
+//     matrix; `frames_to_trim = 3` keeps only the last of the four frames, so the frames 0..2 of
+//     the last stage are never computed.  The decoder's second stage carries two frames (frame 1's
+//     past is frame 0), which is why the 1/2-resolution stage runs twice.
+//   * the encoder is fed four identical frames, so its first TPool's two time taps are one folded
+//     64 -> 64 matrix (pack time), the next TPool averages the two frames that differ, and every
+//     block below it runs at T = 1.
+//
+// The Wan 2.1 latent statistics live in the checkpoint: the decoder input kernel applies
+// z_raw = z * std + mean then Clamp(x) = tanh(x / 3) * 3, and the encoder head has
+// (z_raw - mean) / std folded into its rows and bias.  The decoder's last convolution maps [0,1] to
+// [-1,1] inside the tensor-op epilogue (out_scale = 2, out_shift = -1, clamp).
+// ---------------------------------------------------------------------------
+
+struct LtNames {
+    std::string pad[3], up2x[3], cat, catpad, poly2, dec_in, enc_in;
+    std::string conv3_64, conv3_64k16, conv3_16, conv1, small_oc_cl;
+    LtNames() {
+        pad[0] = act_name("kernel_lt_pad", "_64");
+        pad[1] = act_name("kernel_lt_pad", "_128");
+        pad[2] = act_name("kernel_lt_pad", "_256");
+        up2x[0] = act_name("kernel_lt_up2x", "_64");
+        up2x[1] = act_name("kernel_lt_up2x", "_128");
+        up2x[2] = act_name("kernel_lt_up2x", "_256");
+        cat = act_name("kernel_lt_cat");
+        catpad = act_name("kernel_lt_catpad");
+        poly2 = act_name("kernel_lt_poly2");
+        dec_in = "kernel_lt_dec_in_16";
+        enc_in = "kernel_lt_enc_in_3";
+        conv3_64 = act_name("kernel_vae_conv2d_tensor_3x3_64x64");
+        conv3_64k16 = act_name("kernel_vae_conv2d_tensor_3x3_64x64_k16");
+        conv3_16 = "kernel_vae_conv2d_tensor_3x3_16x64";
+        conv1 = act_name("kernel_vae_conv2d_1x1_64x64");
+        small_oc_cl = act_name("kernel_vae_conv2d_small_oc_cl");
+    }
+    const std::string& pad_at(int C) const {
+        return C == 64 ? pad[0] : (C == 128 ? pad[1] : pad[2]);
+    }
+    const std::string& up_at(int C) const {
+        return C == 64 ? up2x[0] : (C == 128 ? up2x[1] : up2x[2]);
+    }
+};
+
+const LtNames& lt_names() {
+    static const LtNames names;
+    return names;
+}
+
+// The checkpoint names its own VAE, and each half is detected on its own so that a checkpoint can
+// keep the full Qwen-Image 2D encoder while running the LightTAE decoder:
+//   `lighttae.encoder.*` / `lighttae.decoder.*`  LightTAE (the tensors keep their TAEHV module
+//                                                names), 128 tensors, F16 tap-major weights
+//   `vae.encoder.*` / `vae.decoder.*`            the full Qwen-Image 2D VAE
+bool light_encode(const SafetensorsFile& w) {
+    return w.has("lighttae.encoder.0.weight") && w.has("lighttae.encoder.17.weight");
+}
+
+bool light_decode(const SafetensorsFile& w) {
+    return w.has("lighttae.decoder.1.weight") && w.has("lighttae.decoder.22.weight") &&
+           w.has("lighttae.dec.latents_std");
+}
+
+// ---------------------------------------------------------------------------
+// LightTAE stage launchers.  Every source is a channel-last plane of `VaeAct`; every convolution
+// input is the F16 plane with a one pixel zero border that the tensor-op kernels read.
+// ---------------------------------------------------------------------------
+
+const int LT_PAD = 1;
+
+// A stage that writes a plane verifies its scratch up front: a channel count that does not match
+// the buffer it was handed would otherwise overwrite the next allocation silently.
+void lt_need(const gpu::Buf& b, size_t bytes, const char* what) {
+    if (b.bytes < bytes) {
+        vosr::fail("lighttae: scratch for %s holds %zu bytes, the stage writes %zu\n", what,
+                   b.bytes, bytes);
+    }
+}
+
+// [H][W][C] -> padded [H+2][W+2][C] F16.
+void lt_pad(gpu::Device& dev, int C, int H, int W, const void* src, gpu::Buf& dst_pad) {
+    lt_need(dst_pad, (size_t)C * (size_t)(H + 2) * (size_t)(W + 2) * sizeof(VaeAct),
+            "lt_pad");
+    KArgsVaeNormPad p{};
+    p.C = C;
+    p.H = H;
+    p.W = W;
+    p.pad_top = LT_PAD;
+    p.pad_left = LT_PAD;
+    p.pad_bottom = LT_PAD;
+    p.pad_right = LT_PAD;
+    const int PW = W + 2 * LT_PAD;
+    const int vecs = PW * (C / 4);
+    dev.dispatch(lt_names().pad_at(C), (uint32_t)((vecs + 255) / 256), (uint32_t)(H + 2 * LT_PAD),
+                 1, 256, 1, 1, &p, sizeof(p), {src, nullptr, dst_pad.p});
+}
+
+// [H][W][C] -> [2H][2W][C] nearest 2x, no border (the decoder's TGrow reads the big plane).
+void lt_up2x(gpu::Device& dev, int C, int H, int W, const void* src, gpu::Buf& dst) {
+    lt_need(dst, (size_t)C * (size_t)(2 * H) * (size_t)(2 * W) * sizeof(VaeAct), "lt_up2x");
+    KArgsVaeNormPad p{};
+    p.C = C;
+    p.H = H;
+    p.W = W;
+    const int PW = 2 * W;
+    const int vecs = PW * (C / 4);
+    dev.dispatch(lt_names().up_at(C), (uint32_t)((vecs + 255) / 256), (uint32_t)(2 * H), 1, 256, 1,
+                 1, &p, sizeof(p), {src, nullptr, dst.p});
+}
+
+// Two 64-channel planes -> one 128-channel plane (the encoder's second TPool).
+void lt_cat(gpu::Device& dev, int H, int W, const void* a, const void* b, gpu::Buf& dst) {
+    lt_need(dst, (size_t)128 * (size_t)H * (size_t)W * sizeof(VaeAct), "lt_cat");
+    KArgsVaeNormPad p{};
+    p.C = 64;
+    p.H = H;
+    p.W = W;
+    const int vecs = W * 16;
+    dev.dispatch(lt_names().cat, (uint32_t)((vecs + 255) / 256), (uint32_t)H, 1, 256, 1, 1, &p,
+                 sizeof(p), {a, b, dst.p});
+}
+
+// Two 64-channel planes -> one padded F16 128-channel conv plane, pixel = [current | past].
+void lt_catpad(gpu::Device& dev, int H, int W, const void* cur, const void* past,
+              gpu::Buf& dst_pad) {
+    lt_need(dst_pad, (size_t)128 * (size_t)(H + 2) * (size_t)(W + 2) * sizeof(VaeAct),
+            "lt_catpad");
+    KArgsVaeNormPad p{};
+    p.C = 64;
+    p.H = H;
+    p.W = W;
+    p.pad_top = LT_PAD;
+    p.pad_left = LT_PAD;
+    p.pad_bottom = LT_PAD;
+    p.pad_right = LT_PAD;
+    const int PW = W + 2 * LT_PAD;
+    const int vecs = PW * 16;
+    dev.dispatch(lt_names().catpad, (uint32_t)((vecs + 255) / 256), (uint32_t)(H + 2 * LT_PAD), 1,
+                 256, 1, 1, &p, sizeof(p), {cur, past, dst_pad.p});
+}
+
+// Stride-2 gather with the convolution's symmetric padding -> [4][SH][SW][64] F16.
+void lt_poly2(gpu::Device& dev, int H, int W, const void* src, gpu::Buf& dst_poly) {
+    lt_need(dst_poly, (size_t)64 * 4 * (size_t)((H >> 1) + 1) * (size_t)((W >> 1) + 1) *
+                          sizeof(VaeAct), "lt_poly2");
+    KArgsVaeNormPad p{};
+    p.C = 64;
+    p.H = H;
+    p.W = W;
+    const int SH = (H >> 1) + 1;
+    const int SW = (W >> 1) + 1;
+    const int vecs = SW * 16;
+    dev.dispatch(lt_names().poly2, (uint32_t)((vecs + 255) / 256), (uint32_t)(SH * 4), 1, 256, 1,
+                 1, &p, sizeof(p), {src, nullptr, dst_poly.p});
+}
+
+// Planar f32 latents [16][H][W] -> denormalised, clamped, padded F16 [H+2][W+2][16].
+void lt_dec_in(gpu::Device& dev, int H, int W, const void* lat_planar, const void* mean,
+               const void* std, gpu::Buf& dst_pad) {
+    lt_need(dst_pad, (size_t)16 * (size_t)(H + 2) * (size_t)(W + 2) * sizeof(VaeAct), "lt_dec_in");
+    KArgsVaeNormPad p{};
+    p.C = 16;
+    p.H = H;
+    p.W = W;
+    p.pad_top = LT_PAD;
+    p.pad_left = LT_PAD;
+    p.pad_bottom = LT_PAD;
+    p.pad_right = LT_PAD;
+    const int PW = W + 2 * LT_PAD;
+    const int vecs = PW * 4;
+    dev.dispatch(lt_names().dec_in, (uint32_t)((vecs + 255) / 256), (uint32_t)(H + 2 * LT_PAD), 1,
+                 256, 1, 1, &p, sizeof(p), {lat_planar, mean, std, dst_pad.p});
+}
+
+// Planar f32 rgb [3][H][W] in [-1,1] -> [0,1], padded F16 [H+2][W+2][3].
+void lt_enc_in(gpu::Device& dev, int H, int W, const void* rgb_planar, gpu::Buf& dst_pad) {
+    lt_need(dst_pad, (size_t)3 * (size_t)(H + 2) * (size_t)(W + 2) * sizeof(VaeAct), "lt_enc_in");
+    KArgsVaeNormPad p{};
+    p.C = 3;
+    p.H = H;
+    p.W = W;
+    p.pad_top = LT_PAD;
+    p.pad_left = LT_PAD;
+    p.pad_bottom = LT_PAD;
+    p.pad_right = LT_PAD;
+    const int PW = W + 2 * LT_PAD;
+    dev.dispatch(lt_names().enc_in, (uint32_t)((PW + 255) / 256), (uint32_t)(H + 2 * LT_PAD), 1,
+                 256, 1, 1, &p, sizeof(p), {rgb_planar, nullptr, dst_pad.p});
+}
+
+struct LtConv {
+    int ic = 0;              // 0 = the packed input-channel count
+    int w_row = 0;           // 0 = the packed input-channel count
+    const void* residual = nullptr;
+    bool relu = false;
+    float scale = 0.0f;
+    float shift = 0.0f;
+    int clamp = 0;
+    int planar = 0;
+};
+
+// plain, relu (+ optional residual), T = 1 mem-block conv.0 (half the packed rows), and the
+// decoder's last two convolutions.
+LtConv lt_plain() { return LtConv{}; }
+LtConv lt_relu(const void* residual = nullptr) {
+    LtConv o;
+    o.relu = true;
+    o.residual = residual;
+    return o;
+}
+LtConv lt_sliced(int n_in) {
+    LtConv o;
+    o.ic = n_in;
+    o.w_row = 2 * n_in;
+    o.relu = true;
+    return o;
+}
+LtConv lt_latent_head() {
+    LtConv o;
+    o.planar = 1;
+    return o;
+}
+LtConv lt_rgb_out() {
+    LtConv o;
+    o.scale = 2.0f;
+    o.shift = -1.0f;
+    o.clamp = 1;
+    o.planar = 1;
+    return o;
+}
+
+// One 3x3 convolution of the LightTAE graph.  OC 64 uses the 64-row tensor tile, 128 and 256 the
+// 128-row one, 16 (the encoder's latent head) the planar 16-row one; IC 16 is the only shape that
+// needs the k-16 tensor mode.
+void lt_conv3(gpu::Device& dev, const SafetensorsFile& w, const char* name, int IH, int IW,
+              int stride, int pt, int pl, int pb, int pr, const void* xp, const LtConv& o,
+              gpu::Buf& out) {
+    CachedConv& c = get_conv(w, name);
+    const int IC = o.ic != 0 ? o.ic : c.IC;
+    KArgsVaeConv2d p{};
+    p.IC = IC;
+    p.OC = c.OC;
+    p.IH = IH;
+    p.IW = IW;
+    p.OH = (IH + pt + pb - c.KH) / stride + 1;
+    p.OW = (IW + pl + pr - c.KW) / stride + 1;
+    p.KH = c.KH;
+    p.KW = c.KW;
+    p.stride = stride;
+    p.pad_top = pt;
+    p.pad_left = pl;
+    p.pad_bottom = pb;
+    p.pad_right = pr;
+    p.has_bias = c.bias ? 1 : 0;
+    p.has_residual = o.residual ? 1 : 0;
+    p.clamp_m1_p1 = o.clamp;
+    lt_need(out, (size_t)p.OH * (size_t)p.OW * (size_t)c.OC *
+                     (o.planar ? sizeof(float) : sizeof(VaeAct)), name);
+    p.w_row = o.w_row;
+    p.apply_relu = o.relu ? 1 : 0;
+    p.out_scale = o.scale;
+    p.out_shift = o.shift;
+    if (c.KH != 3 || c.KW != 3) {
+        vosr::fail("lighttae: '%s' is not a 3x3 convolution\n", name);
+    }
+    if (IC == 3) {
+        // the encoder's rgb head 3 -> 64: every output channel accumulated in one thread
+        if (o.planar) {
+            vosr::fail("lighttae: '%s' with IC = 3 needs a channel-last destination\n", name);
+        }
+        if (c.OC > 128) vosr::fail("lighttae: '%s' has OC = %d for an IC = 3 input\n", name, c.OC);
+        dev.dispatch(lt_names().small_oc_cl.c_str(), (uint32_t)((p.OW + 255) / 256),
+                     (uint32_t)p.OH, 1, 256, 1, 1, &p, sizeof(p),
+                     {c.wt, xp, out.p, c.bias, o.residual});
+        return;
+    }
+    if (c.OC == 3) {
+        // the decoder's rgb head: three output planes, every output channel in one thread
+        if (!o.planar) {
+            vosr::fail("lighttae: '%s' writes the planar tile and cannot go channel last\n", name);
+        }
+        if ((IC & 31) != 0) vosr::fail("lighttae: '%s' has IC = %d\n", name, IC);
+        dev.dispatch("kernel_vae_conv2d_small_oc", (uint32_t)((p.OW + 255) / 256),
+                     (uint32_t)p.OH, 1, 256, 1, 1, &p, sizeof(p),
+                     {c.wt, xp, out.p, c.bias, o.residual});
+        return;
+    }
+    int TM = 64;
+    const char* kname = lt_names().conv3_64.c_str();
+    if (c.OC == 16) {
+        TM = 16;
+        kname = lt_names().conv3_16.c_str();
+        if (!o.planar) vosr::fail("lighttae: '%s' is the 16-row conv, which needs a planar tile\n",
+                                  name);
+    } else if (c.OC % 64 == 0) {
+        TM = 64;
+        kname = (IC % 32 == 0) ? lt_names().conv3_64.c_str() : lt_names().conv3_64k16.c_str();
+    } else if (c.OC % 64 != 0) {
+        vosr::fail("lighttae: no 3x3 tensor tile for OC = %d ('%s')\n", c.OC, name);
+    }
+    if (IC % 32 != 0 && (IC != 16 || c.OC == 16)) {
+        vosr::fail("lighttae: no tensor mode for IC = %d ('%s')\n", IC, name);
+    }
+    const int TN = 64;
+    const int tpr = (p.OW + TN - 1) / TN;
+    const uint32_t gx = (uint32_t)(tpr * p.OH);
+    const uint32_t gy = (uint32_t)((p.OC + TM - 1) / TM);
+    dev.dispatch(kname, gx, gy, 1, 128, 1, 1, &p, sizeof(p),
+                 {c.wt, xp, out.p, c.bias, o.residual});
+}
+
+// One 1x1 convolution (every TGrow / TPool matrix).  `rows` selects an output-channel range of the
+// packed matrix: the decoder's last TGrow only keeps the frame that survives the trim, so it runs
+// rows [64, 128) alone.
+void lt_conv1(gpu::Device& dev, const SafetensorsFile& w, const char* name, int rows_lo, int rows,
+              int H, int W, const void* src, gpu::Buf& out) {
+    CachedConv& c = get_conv(w, name);
+    if (!c.is_1x1()) vosr::fail("lighttae: '%s' is not a 1x1 convolution\n", name);
+    if (c.OC % 64 != 0 || rows % 64 != 0) {
+        vosr::fail("lighttae: 1x1 '%s' with %d rows is not a 64-row tensor shape\n", name, rows);
+    }
+    if (c.IC % 32 != 0) vosr::fail("lighttae: 1x1 '%s' has IC = %d\n", name, c.IC);
+    KArgsVaeConv2d p{};
+    p.IC = c.IC;
+    p.OC = rows;
+    p.IH = H;
+    p.IW = W;
+    p.OH = H;
+    p.OW = W;
+    p.KH = 1;
+    p.KW = 1;
+    p.stride = 1;
+    p.has_bias = c.bias ? 1 : 0;
+    const int64_t n = (int64_t)H * W;
+    lt_need(out, (size_t)n * (size_t)rows * sizeof(VaeAct), name);
+    const int TM = 64, TN = 64;
+    const void* wp = (const uint16_t*)c.wt + (size_t)rows_lo * (size_t)c.IC;
+    const void* bp = c.bias ? (const float*)c.bias + rows_lo : nullptr;
+    dev.dispatch(lt_names().conv1, (uint32_t)((n + TN - 1) / TN),
+                 (uint32_t)((rows + TM - 1) / TM), 1, 128, 1, 1, &p, sizeof(p),
+                 {wp, src, out.p, bp, nullptr});
+}
+
+// ---------------------------------------------------------------------------
+// decoder: latent tile [16][lt][lw] f32 -> planar tile [3][8lt][8lw] f32 in [-1,1]
+// ---------------------------------------------------------------------------
+
+struct LtDecScratch {
+    gpu::Buf in, out;
+    gpu::Buf s8[4], s8p;                        // 1/8: 256 channels
+    gpu::Buf s4[4], s4u, s4v, s4p128, s4p256;   // 1/4: 128 channels (s4u, s4v, s4p256: 256)
+    gpu::Buf s2[2][4], s2g[3], s2p64, s2p128;   // 1/2: two frames of 64 channels
+    gpu::Buf f1u, f1a, f1p;                     // full resolution: 64 channels
+};
+
+// One mem-block at T = 1: the past plane is zero, so conv.0 multiplies the first n_in of its
+// 2 n_in packed input rows.  ReLU is fused into each convolution's store.
+void lt_memblock_t1(gpu::Device& dev, const SafetensorsFile& w, const std::string& p, int C,
+                    int H, int Wd, const gpu::Buf& in, gpu::Buf& out, gpu::Buf& mid,
+                    gpu::Buf& nxt, gpu::Buf& pad) {
+    lt_pad(dev, C, H, Wd, in.p, pad);
+    lt_conv3(dev, w, (p + ".conv.0").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_sliced(C), mid);
+    lt_pad(dev, C, H, Wd, mid.p, pad);
+    lt_conv3(dev, w, (p + ".conv.2").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(), nxt);
+    lt_pad(dev, C, H, Wd, nxt.p, pad);
+    lt_conv3(dev, w, (p + ".conv.4").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(in.p), out);
+}
+
+// One mem-block at T = 2: frame 0 reads the zero half of the packed rows, frame 1 reads
+// cat([current, past]) as one 2 C plane, and each frame keeps its own residual.
+void lt_memblock_t2(gpu::Device& dev, const SafetensorsFile& w, const std::string& p, int C,
+                    int H, int Wd, const gpu::Buf& in0, const gpu::Buf& in1, gpu::Buf& out0,
+                    gpu::Buf& out1, gpu::Buf& mid0, gpu::Buf& mid1, gpu::Buf& nxt0,
+                    gpu::Buf& nxt1, gpu::Buf& pad, gpu::Buf& catpad) {
+    lt_pad(dev, C, H, Wd, in0.p, pad);
+    lt_conv3(dev, w, (p + ".conv.0").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_sliced(C), mid0);
+    lt_catpad(dev, H, Wd, in1.p, in0.p, catpad);
+    lt_conv3(dev, w, (p + ".conv.0").c_str(), H, Wd, 1, 1, 1, 1, 1, catpad.p, lt_relu(), mid1);
+    lt_pad(dev, C, H, Wd, mid0.p, pad);
+    lt_conv3(dev, w, (p + ".conv.2").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(), nxt0);
+    lt_pad(dev, C, H, Wd, mid1.p, pad);
+    lt_conv3(dev, w, (p + ".conv.2").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(), nxt1);
+    lt_pad(dev, C, H, Wd, nxt0.p, pad);
+    lt_conv3(dev, w, (p + ".conv.4").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(in0.p), out0);
+    lt_pad(dev, C, H, Wd, nxt1.p, pad);
+    lt_conv3(dev, w, (p + ".conv.4").c_str(), H, Wd, 1, 1, 1, 1, 1, pad.p, lt_relu(in1.p), out1);
+}
+
+void lt_decode_tile(gpu::Device& dev, const SafetensorsFile& w, LtDecScratch& s, int lt, int lw) {
+    const void* mean = w.get("lighttae.dec.latents_mean").data;
+    const void* std = w.get("lighttae.dec.latents_std").data;
+    // ---- 1/8 resolution, one frame ----
+    lt_dec_in(dev, lt, lw, s.in.p, mean, std, s.s8p);
+    lt_conv3(dev, w, "lighttae.decoder.1", lt, lw, 1, 1, 1, 1, 1, s.s8p.p, lt_relu(), s.s8[0]);
+    const char* mb8[3] = {"lighttae.decoder.3", "lighttae.decoder.4", "lighttae.decoder.5"};
+    for (int i = 0; i < 3; ++i) {
+        gpu::Buf& in = s.s8[i & 1];
+        gpu::Buf& out = s.s8[(i & 1) ^ 1];
+        lt_memblock_t1(dev, w, mb8[i], 256, lt, lw, in, out, s.s8[2], s.s8[3], s.s8p);
+    }
+    // ---- upsample to 1/4, TGrow 256 -> 256 at T = 1, then 256 -> 128 ----
+    lt_up2x(dev, 256, lt, lw, s.s8[1].p, s.s4u);
+    lt_conv1(dev, w, "lighttae.decoder.7.conv", 0, 256, 2 * lt, 2 * lw, s.s4u.p, s.s4v);
+    lt_pad(dev, 256, 2 * lt, 2 * lw, s.s4v.p, s.s4p256);
+    lt_conv3(dev, w, "lighttae.decoder.8", 2 * lt, 2 * lw, 1, 1, 1, 1, 1, s.s4p256.p, lt_plain(),
+             s.s4[1]);
+    // conv8 left its result in s4[1]; the three blocks ping-pong from there and land in s4[0]
+    const char* mb4[3] = {"lighttae.decoder.9", "lighttae.decoder.10", "lighttae.decoder.11"};
+    for (int i = 0; i < 3; ++i) {
+        gpu::Buf& in = s.s4[(i & 1) ^ 1];
+        gpu::Buf& out = s.s4[i & 1];
+        lt_memblock_t1(dev, w, mb4[i], 128, 2 * lt, 2 * lw, in, out, s.s4[2], s.s4[3], s.s4p128);
+    }
+    // ---- upsample to 1/2, TGrow 128 -> 256 gives the two frames the rest of the decoder needs ----
+    lt_up2x(dev, 128, 2 * lt, 2 * lw, s.s4[0].p, s.s2g[0]);   // staging for the 1x1 conv
+    lt_conv1(dev, w, "lighttae.decoder.13.conv", 0, 128, 4 * lt, 4 * lw, s.s2g[0].p, s.s2g[1]);
+    lt_conv1(dev, w, "lighttae.decoder.13.conv", 128, 128, 4 * lt, 4 * lw, s.s2g[0].p,
+             s.s2g[2]);
+    // frame 0 and frame 1 at 1/2 resolution, both through conv 128 -> 64
+    lt_pad(dev, 128, 4 * lt, 4 * lw, s.s2g[1].p, s.s2p128);
+    lt_conv3(dev, w, "lighttae.decoder.14", 4 * lt, 4 * lw, 1, 1, 1, 1, 1, s.s2p128.p, lt_plain(),
+             s.s2[0][0]);
+    lt_pad(dev, 128, 4 * lt, 4 * lw, s.s2g[2].p, s.s2p128);
+    lt_conv3(dev, w, "lighttae.decoder.14", 4 * lt, 4 * lw, 1, 1, 1, 1, 1, s.s2p128.p, lt_plain(),
+             s.s2[0][1]);
+    // mem-block 15: (s2[0][0], s2[0][1]) -> (s2[1][0], s2[1][1])
+    lt_memblock_t2(dev, w, "lighttae.decoder.15", 64, 4 * lt, 4 * lw, s.s2[0][0], s.s2[0][1],
+                   s.s2[1][0], s.s2[1][1], s.s2[1][2], s.s2[1][3], s.s2[0][2], s.s2[0][3],
+                   s.s2p64, s.s2p128);
+    // mem-block 16: -> (s2[0][0], s2[0][1])
+    lt_memblock_t2(dev, w, "lighttae.decoder.16", 64, 4 * lt, 4 * lw, s.s2[1][0], s.s2[1][1],
+                   s.s2[0][0], s.s2[0][1], s.s2[0][2], s.s2[0][3], s.s2[1][2], s.s2[1][3],
+                   s.s2p64, s.s2p128);
+    // mem-block 17: -> (s2[1][0], s2[1][1])
+    lt_memblock_t2(dev, w, "lighttae.decoder.17", 64, 4 * lt, 4 * lw, s.s2[0][0], s.s2[0][1],
+                   s.s2[1][0], s.s2[1][1], s.s2[1][2], s.s2[1][3], s.s2[0][2], s.s2[0][3],
+                   s.s2p64, s.s2p128);
+    // ---- full resolution: only the frame that survives frames_to_trim = 3 is computed ----
+    lt_up2x(dev, 64, 4 * lt, 4 * lw, s.s2[1][1].p, s.f1u);
+    lt_conv1(dev, w, "lighttae.decoder.19.conv", 64, 64, 8 * lt, 8 * lw, s.f1u.p, s.f1a);
+    lt_pad(dev, 64, 8 * lt, 8 * lw, s.f1a.p, s.f1p);
+    lt_conv3(dev, w, "lighttae.decoder.20", 8 * lt, 8 * lw, 1, 1, 1, 1, 1, s.f1p.p, lt_relu(),
+             s.f1a);
+    lt_pad(dev, 64, 8 * lt, 8 * lw, s.f1a.p, s.f1p);
+    lt_conv3(dev, w, "lighttae.decoder.22", 8 * lt, 8 * lw, 1, 1, 1, 1, 1, s.f1p.p, lt_rgb_out(),
+             s.out);
+}
+
+LtDecScratch ensure_lt_dec_scratch(gpu::Device& dev, int lt, int lw) {
+    LtDecScratch s;
+    const size_t h = sizeof(VaeAct);
+    const size_t f = sizeof(float);
+    const int p8 = lt, q8 = lw;          // 1/8
+    const int p4 = 2 * lt, q4 = 2 * lw;  // 1/4
+    const int p2 = 4 * lt, q2 = 4 * lw;  // 1/2
+    const int p1 = 8 * lt, q1 = 8 * lw;  // full
+    s.in = dev.scratch("lt.dec.in", (size_t)16 * p8 * q8 * f);
+    s.out = dev.scratch("lt.dec.out", (size_t)3 * p1 * q1 * f);
+    for (int i = 0; i < 4; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "lt.dec.s8_%d", i);
+        s.s8[i] = dev.scratch(name, (size_t)256 * p8 * q8 * h);
+    }
+    s.s8p = dev.scratch("lt.dec.s8p", (size_t)256 * (p8 + 2) * (q8 + 2) * h);
+    {
+        static const char* names[4] = {"lt.dec.s4a", "lt.dec.s4b", "lt.dec.s4c", "lt.dec.s4d"};
+        for (int i = 0; i < 4; ++i) {
+            s.s4[i] = dev.scratch(names[i], (size_t)128 * p4 * q4 * h);
+        }
+    }
+    s.s4u = dev.scratch("lt.dec.s4u", (size_t)256 * p4 * q4 * h);
+    s.s4v = dev.scratch("lt.dec.s4v", (size_t)256 * p4 * q4 * h);
+    s.s4p128 = dev.scratch("lt.dec.s4p128", (size_t)128 * (p4 + 2) * (q4 + 2) * h);
+    s.s4p256 = dev.scratch("lt.dec.s4p256", (size_t)256 * (p4 + 2) * (q4 + 2) * h);
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            char name[32];
+            snprintf(name, sizeof(name), "lt.dec.s2_%d_%d", i, j);
+            s.s2[i][j] = dev.scratch(name, (size_t)64 * p2 * q2 * h);
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "lt.dec.s2g_%d", i);
+        s.s2g[i] = dev.scratch(name, (size_t)128 * p2 * q2 * h);
+    }
+    s.s2p64 = dev.scratch("lt.dec.s2p64", (size_t)64 * (p2 + 2) * (q2 + 2) * h);
+    s.s2p128 = dev.scratch("lt.dec.s2p128", (size_t)128 * (p2 + 2) * (q2 + 2) * h);
+    s.f1u = dev.scratch("lt.dec.f1u", (size_t)64 * p1 * q1 * h);
+    s.f1a = dev.scratch("lt.dec.f1a", (size_t)64 * p1 * q1 * h);
+    s.f1p = dev.scratch("lt.dec.f1p", (size_t)64 * (p1 + 2) * (q1 + 2) * h);
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// encoder: pixel tile [3][IH][IW] f32 in [-1,1] -> planar latent tile [16][IH/8][IW/8] f32
+// ---------------------------------------------------------------------------
+
+struct LtEncScratch {
+    gpu::Buf in, out;
+    gpu::Buf e_in, e_a, e_b, e_p, e_poly;                       // full resolution, 64 channels
+    gpu::Buf h[2][4], h_cat, h_p, h_catpad, h_poly;             // 1/2: two frames, 64 channels
+    gpu::Buf q[4], q_p, q_poly;                                 // 1/4, 64 channels
+    gpu::Buf l[4], l_p;                                         // 1/8, 64 channels
+};
+
+void lt_encode_tile(gpu::Device& dev, const SafetensorsFile& w, LtEncScratch& s, int IH, int IW) {
+    // ---- full resolution: conv_in, the folded first pool, then the first stride-2 conv ----
+    lt_enc_in(dev, IH, IW, s.in.p, s.e_in);
+    lt_conv3(dev, w, "lighttae.encoder.0", IH, IW, 1, 1, 1, 1, 1, s.e_in.p, lt_relu(), s.e_a);
+    lt_conv1(dev, w, "lighttae.encoder.2.conv", 0, 64, IH, IW, s.e_a.p, s.e_b);
+    lt_poly2(dev, IH, IW, s.e_b.p, s.e_poly);
+    lt_conv3(dev, w, "lighttae.encoder.3", IH, IW, 2, 0, 0, 1, 1, s.e_poly.p, lt_plain(),
+             s.e_a);                                    // -> (IH/2, IW/2)
+    const int H2 = IH / 2, W2 = IW / 2;
+    // ---- 1/2 resolution, two live frames ----
+    lt_memblock_t2(dev, w, "lighttae.encoder.4", 64, H2, W2, s.e_a, s.e_a, s.h[0][0], s.h[0][1],
+                   s.h[1][2], s.h[1][3], s.h[1][0], s.h[1][1], s.h_p, s.h_catpad);
+    lt_memblock_t2(dev, w, "lighttae.encoder.5", 64, H2, W2, s.h[0][0], s.h[0][1], s.h[1][0],
+                   s.h[1][1], s.h[0][2], s.h[0][3], s.h[1][2], s.h[1][3], s.h_p, s.h_catpad);
+    lt_memblock_t2(dev, w, "lighttae.encoder.6", 64, H2, W2, s.h[1][0], s.h[1][1], s.h[0][0],
+                   s.h[0][1], s.h[1][2], s.h[1][3], s.h[0][2], s.h[0][3], s.h_p, s.h_catpad);
+    // ---- the second TPool averages the two frames that differ, then a stride-2 conv ----
+    lt_cat(dev, H2, W2, s.h[0][0].p, s.h[0][1].p, s.h_cat);
+    lt_conv1(dev, w, "lighttae.encoder.7.conv", 0, 64, H2, W2, s.h_cat.p, s.h[1][0]);
+    lt_poly2(dev, H2, W2, s.h[1][0].p, s.h_poly);
+    lt_conv3(dev, w, "lighttae.encoder.8", H2, W2, 2, 0, 0, 1, 1, s.h_poly.p, lt_plain(),
+             s.q[0]);                                   // -> (H2/2, W2/2)
+    const int H4 = H2 / 2, W4 = W2 / 2;
+    // ---- 1/4 and 1/8 resolution, one frame each ----
+    const char* mbq[3] = {"lighttae.encoder.9", "lighttae.encoder.10", "lighttae.encoder.11"};
+    for (int i = 0; i < 3; ++i) {
+        lt_memblock_t1(dev, w, mbq[i], 64, H4, W4, s.q[i & 1], s.q[(i & 1) ^ 1], s.q[2], s.q[3],
+                       s.q_p);
+    }
+    lt_conv1(dev, w, "lighttae.encoder.12.conv", 0, 64, H4, W4, s.q[1].p, s.q[0]);
+    lt_poly2(dev, H4, W4, s.q[0].p, s.q_poly);
+    lt_conv3(dev, w, "lighttae.encoder.13", H4, W4, 2, 0, 0, 1, 1, s.q_poly.p, lt_plain(),
+             s.l[0]);                                   // -> (H4/2, W4/2)
+    const int H8 = H4 / 2, W8 = W4 / 2;
+    const char* mbl[3] = {"lighttae.encoder.14", "lighttae.encoder.15", "lighttae.encoder.16"};
+    for (int i = 0; i < 3; ++i) {
+        lt_memblock_t1(dev, w, mbl[i], 64, H8, W8, s.l[i & 1], s.l[(i & 1) ^ 1], s.l[2], s.l[3],
+                       s.l_p);
+    }
+    // ---- latent head: (W x + b - wan_mean) / wan_std already folded into the packed rows ----
+    lt_pad(dev, 64, H8, W8, s.l[1].p, s.l_p);
+    lt_conv3(dev, w, "lighttae.encoder.17", H8, W8, 1, 1, 1, 1, 1, s.l_p.p, lt_latent_head(),
+             s.out);
+}
+
+LtEncScratch ensure_lt_enc_scratch(gpu::Device& dev, int IH, int IW) {
+    LtEncScratch s;
+    const size_t h = sizeof(VaeAct);
+    const size_t f = sizeof(float);
+    const int H2 = IH / 2, W2 = IW / 2;
+    const int H4 = H2 / 2, W4 = W2 / 2;
+    const int H8 = H4 / 2, W8 = W4 / 2;
+    s.in = dev.scratch("lt.enc.in", (size_t)3 * IH * IW * f);
+    s.out = dev.scratch("lt.enc.out", (size_t)16 * H8 * W8 * f);
+    s.e_in = dev.scratch("lt.enc.e_in", (size_t)3 * (IH + 2) * (IW + 2) * h);
+    s.e_a = dev.scratch("lt.enc.e_a", (size_t)64 * IH * IW * h);
+    s.e_b = dev.scratch("lt.enc.e_b", (size_t)64 * IH * IW * h);
+    s.e_p = dev.scratch("lt.enc.e_p", (size_t)64 * (IH + 2) * (IW + 2) * h);
+    s.e_poly = dev.scratch("lt.enc.e_poly", (size_t)64 * 4 * ((IH >> 1) + 1) * ((IW >> 1) + 1) * h);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            if (i == 2 && j > 0) break;
+            char name[32];
+            snprintf(name, sizeof(name), "lt.enc.h_%d_%d", i, j);
+            s.h[i][j] = dev.scratch(name, (size_t)64 * H2 * W2 * h);
+        }
+    }
+    s.h_cat = dev.scratch("lt.enc.h_cat", (size_t)128 * H2 * W2 * h);
+    s.h_p = dev.scratch("lt.enc.h_p", (size_t)64 * (H2 + 2) * (W2 + 2) * h);
+    s.h_catpad = dev.scratch("lt.enc.h_catpad", (size_t)128 * (H2 + 2) * (W2 + 2) * h);
+    s.h_poly = dev.scratch("lt.enc.h_poly", (size_t)64 * 4 * ((H2 >> 1) + 1) * ((W2 >> 1) + 1) * h);
+    for (int i = 0; i < 4; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "lt.enc.q_%d", i);
+        s.q[i] = dev.scratch(name, (size_t)64 * H4 * W4 * h);
+    }
+    s.q_p = dev.scratch("lt.enc.q_p", (size_t)64 * (H4 + 2) * (W4 + 2) * h);
+    s.q_poly = dev.scratch("lt.enc.q_poly", (size_t)64 * 4 * ((H4 >> 1) + 1) * ((W4 >> 1) + 1) * h);
+    for (int i = 0; i < 4; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "lt.enc.l_%d", i);
+        s.l[i] = dev.scratch(name, (size_t)64 * H8 * W8 * h);
+    }
+    s.l_p = dev.scratch("lt.enc.l_p", (size_t)64 * (H8 + 2) * (W8 + 2) * h);
+    return s;
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -882,7 +1486,14 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     const int tile_h = single ? lh_p : lt;
     const int tile_w = single ? lw_p : lt;
     const int64_t tile_pix = (int64_t)tile_h * AE_FACTOR * tile_w * AE_FACTOR;
-    VaeScratch s = ensure_scratch(dev, tile_pix, tile_h * AE_FACTOR, tile_w * AE_FACTOR);
+    const bool light = light_encode(weights);
+    VaeScratch s{};
+    LtEncScratch ls;
+    if (light) {
+        ls = ensure_lt_enc_scratch(dev, tile_h * AE_FACTOR, tile_w * AE_FACTOR);
+    } else {
+        s = ensure_scratch(dev, tile_pix, tile_h * AE_FACTOR, tile_w * AE_FACTOR);
+    }
 
     const int lc = 16;
     const int th = tile_h, tw = tile_w;
@@ -894,8 +1505,8 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     memset(wacc.p, 0, sizeof(float) * (size_t)lh_p * lw_p);
     run_gauss2d(dev, lc, th, tw, gw.p);
 
-    float* in = s.in.as<float>();
-    const float* out = s.out.as<float>();
+    float* in = light ? ls.in.as<float>() : s.in.as<float>();
+    const float* out = light ? ls.out.as<float>() : s.out.as<float>();
     const int tile_px_h = th * AE_FACTOR;
     const int tile_px_w = tw * AE_FACTOR;
 
@@ -913,7 +1524,11 @@ void run_vae_encode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
             }
             run_crop(dev, 3, Hp, Wp, tile_px_h, tile_px_w, hi * AE_FACTOR, wi * AE_FACTOR,
                      src, in);
-            encode_tile(dev, weights, s, tile_px_h, tile_px_w);
+            if (light) {
+                lt_encode_tile(dev, weights, ls, tile_px_h, tile_px_w);
+            } else {
+                encode_tile(dev, weights, s, tile_px_h, tile_px_w);
+            }
             run_tile_acc(dev, lc, lh_p, lw_p, th, tw, hi, wi, out, gw.p, acc.p, wacc.p);
             if (++issued == kTilesPerCommit) {
                 dev.commit();
@@ -961,8 +1576,15 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
 
     const int tile_lh = single ? lh : lt;
     const int tile_lw = single ? lw : lt;
-    VaeScratch s = ensure_scratch(dev, (int64_t)tile_lh * AE_FACTOR * tile_lw * AE_FACTOR,
-                                  tile_lh * AE_FACTOR, tile_lw * AE_FACTOR);
+    const bool light = light_decode(weights);
+    VaeScratch s{};
+    LtDecScratch ls;
+    if (light) {
+        ls = ensure_lt_dec_scratch(dev, tile_lh, tile_lw);
+    } else {
+        s = ensure_scratch(dev, (int64_t)tile_lh * AE_FACTOR * tile_lw * AE_FACTOR,
+                           tile_lh * AE_FACTOR, tile_lw * AE_FACTOR);
+    }
 
     const int ph = tile_lh * AE_FACTOR;
     const int pw = tile_lw * AE_FACTOR;
@@ -981,8 +1603,8 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
     memcpy(src_g.p, sr_latent, sizeof(float) * (size_t)16 * lh * lw);
     run_gauss2d(dev, 3, ph, pw, gw.p);
 
-    float* in = s.in.as<float>();
-    const float* out = s.out.as<float>();
+    float* in = light ? ls.in.as<float>() : s.in.as<float>();
+    const float* out = light ? ls.out.as<float>() : s.out.as<float>();
 
     // The accumulation window is [win_y0, win_y0 + ph) of the output canvas. Each row of tiles
     // covers exactly its own window, so the tile accumulator's y0 is always 0; when the window
@@ -1011,7 +1633,11 @@ void run_vae_decode_tiled(gpu::Device& dev, const SafetensorsFile& weights,
         dev.begin();
         for (int wi : w_pos) {
             run_crop(dev, 16, lh, lw, tile_lh, tile_lw, hi, wi, src_g.p, in);
-            decode_tile(dev, weights, s, tile_lh, tile_lw);
+            if (light) {
+                lt_decode_tile(dev, weights, ls, tile_lh, tile_lw);
+            } else {
+                decode_tile(dev, weights, s, tile_lh, tile_lw);
+            }
             run_tile_acc(dev, 3, ph, out_w, ph, pw, 0, wi * AE_FACTOR, out, gw.p, acc.p,
                          wacc.p);
         }

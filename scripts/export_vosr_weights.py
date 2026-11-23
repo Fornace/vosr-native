@@ -41,6 +41,10 @@ Layouts written (all tensors 256-byte aligned; data section starts on a 16 KiB p
     INT8 weights -> [OC, IC] I8 + <name>_scale [OC] F32
     INT4 group-64 -> not exported (evaluated only, see scripts/eval_quant_quality.py)
 
+The LightTAE VAE (taew2_1_v2) variants are not produced here: `scripts/pack_lighttae_into_vosr.py`
+takes one of these full-VAE checkpoints and replaces the encoder, the decoder or both with the
+`lighttae.*` tensors the same host code reads (see src/kernel_abi.md, "LightTAE VAE").
+
 Usage:
     vosr-venv/bin/python scripts/export_vosr_weights.py [--out-root ~/Models]
 """

@@ -22,7 +22,7 @@ Everything below is what the host code dispatches or reads today, verified again
 
 | host file | kernels |
 | --- | --- |
-| `src/vae.cpp` | `kernel_vae_pad_f16`, `kernel_vae_pad_f16_cl_f32_16`, `kernel_vae_norm_pad_cl_f32_{96,192,384}`, `kernel_vae_rmsnorm_cl_f32_384`, `kernel_vae_poly2_cl_f32_{96,192,384}`, `kernel_vae_up2x_cl_f32_{192,384}`, `kernel_vae_conv2d_tensor_3x3_96x64_f32` / `_96x64_k16_f32` / `_128x64_f32` / `_16x64`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_small_oc_cl_f32`, `kernel_vae_conv2d_1x1_64x64_f32`, `kernel_vae_conv2d_1x1_qkv_f32`, `kernel_vae_conv2d_1x1_small_cl_f32`, `kernel_vae_mid_attn_split_f32` with `kernel_vae_mid_attn_merge_f32`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize`, `kernel_crop_2d_f32` (the `_f16` twins are the same kernels for the F16 inter-layer planes; `VAE_ACT_INST` in `shaders/vae_ops.metal` emits both) |
+| `src/vae.cpp` | `kernel_lt_pad_f32_{64,128,256}`, `kernel_lt_up2x_f32_{64,128,256}`, `kernel_lt_cat_f32`, `kernel_lt_catpad_f32`, `kernel_lt_poly2_f32`, `kernel_lt_dec_in_16`, `kernel_lt_enc_in_3` (LightTAE stages, see below), `kernel_vae_pad_f16`, `kernel_vae_pad_f16_cl_f32_16`, `kernel_vae_norm_pad_cl_f32_{96,192,384}`, `kernel_vae_rmsnorm_cl_f32_384`, `kernel_vae_poly2_cl_f32_{96,192,384}`, `kernel_vae_up2x_cl_f32_{192,384}`, `kernel_vae_conv2d_tensor_3x3_96x64_f32` / `_96x64_k16_f32` / `_128x64_f32` / `_16x64`, `kernel_vae_conv2d_small_oc`, `kernel_vae_conv2d_small_oc_cl_f32`, `kernel_vae_conv2d_1x1_64x64_f32`, `kernel_vae_conv2d_1x1_qkv_f32`, `kernel_vae_conv2d_1x1_small_cl_f32`, `kernel_vae_mid_attn_split_f32` with `kernel_vae_mid_attn_merge_f32`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize`, `kernel_crop_2d_f32` (the `_f16` twins are the same kernels for the F16 inter-layer planes; `VAE_ACT_INST` in `shaders/vae_ops.metal` emits both) |
 | `src/dinov2.cpp` | `kernel_dino_crop_bicubic_norm`, `kernel_dino_patch_gather`, `kernel_dino_patch_embed`, `kernel_dino_cls_embed`, `kernel_strip_cls_token`, `kernel_layernorm_mul_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_gelu_quantize_i8_convrot`, `kernel_gelu_f32`, `kernel_vosr_qkv_prep_f16`, `kernel_flash_attn_nax_d64` |
 | `src/dit.cpp` | `kernel_dit_x_embed`, `kernel_dit_final_unpatchify`, `kernel_rms_mul_add_quantize_i8_convrot`, `kernel_rms_mul_add_f32`, `kernel_swiglu_quantize_i8_convrot`, `kernel_swiglu_f32`, `kernel_quantize_i8_convrot`, `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128`, `kernel_vosr_qkv_prep_f16`, `kernel_vosr_ca_qkv_prep_f16`, `kernel_flash_attn_nax_d64`, `kernel_gaussian_weights_2d`, `kernel_tile_accumulate`, `kernel_tile_normalize` |
 | `src/pipeline.mm` | `kernel_bicubic_resize_rgb`, `kernel_wavelet_blur_h`, `kernel_wavelet_blur_v_combine` |
@@ -35,6 +35,13 @@ The exact parameter and buffer lists are in the header comment of each dispatche
 | --- | --- | --- |
 | `kernel_mul_mm_i8_convrot_64x128`, `kernel_mul_mm_f16_64x128` | `(ceil(n/128), ceil(rows/64), 1)` | `(128,1,1)` |
 | `kernel_vae_conv2d_tensor_3x3_96x64` / `_96x64_k16` / `_128x64` / `_16x64` | `(ceil(OW/64)*OH, ceil(OC/TM), 1)`, TM = 96 / 96 / 128 / 16 | `(128,1,1)` |
+| `kernel_vae_conv2d_tensor_3x3_64x64` / `_64x64_k16` | `(ceil(OW/64)*OH, ceil(OC/64), 1)` (LightTAE's OC = 64, 128, 256) | `(128,1,1)` |
+| `kernel_lt_pad_*_C` | `(ceil((W+2)*(C/4)/256), H+2, 1)` | `(256,1,1)` |
+| `kernel_lt_up2x_*_C` | `(ceil(2W*(C/4)/256), 2H, 1)` | `(256,1,1)` |
+| `kernel_lt_cat_*`, `kernel_lt_catpad_*` | `(ceil(W*16/256), H, 1)` / `(ceil((W+2)*16/256), H+2, 1)` | `(256,1,1)` |
+| `kernel_lt_poly2_*` | `(ceil(SW*16/256), SH*4, 1)` | `(256,1,1)` |
+| `kernel_lt_dec_in_16` | `(ceil((W+2)*4/256), H+2, 1)` | `(256,1,1)` |
+| `kernel_lt_enc_in_3` | `(ceil((W+2)/256), H+2, 1)` | `(256,1,1)` |
 | `kernel_vae_conv2d_small_oc`, `_small_oc_cl_*` | `(ceil(OW/256), OH, OC)`, or `(ceil(OW/256), OH, 1)` when `IC == 3 && OC <= 128` or `OC == 3 && IC % 32 == 0` | `(256,1,1)` |
 | `kernel_vae_conv2d_1x1_64x64_*` | `(ceil(N/64), ceil(OC/64), 1)` | `(128,1,1)` |
 | `kernel_vae_conv2d_1x1_qkv_*` | 3 dispatches, `(ceil(N/64), C/64, 1)` with the weight rows, bias and destination plane of q / k / v | `(128,1,1)` |
@@ -182,6 +189,31 @@ the host reads. W8A8 tensors are `I8` with a per-output-channel F32 scale named
 - channel map (verified against the checkpoint): decoder `up_blocks.1.resnets.0` is
   `192 -> 384` (only rank-changing resblock with a `conv_shortcut`), `up_blocks.2.resnets.*` are
   `192 -> 192`, `up_blocks.3.resnets.*` are `96 -> 96`
+
+### LightTAE VAE (prefix `lighttae.`, packed by `scripts/pack_lighttae_into_vosr.py`)
+
+The checkpoint says which VAE it carries: `lighttae.encoder.*` / `lighttae.decoder.*` run the
+LightTAE (taew2_1_v2, Apache-2.0) T = 1 plan in `src/vae.cpp`; `vae.encoder.*` / `vae.decoder.*`
+run the full Qwen-Image 2D VAE.  Each half is detected on its own, so a checkpoint may keep the
+full encoder and replace only the decoder.  Both paths share the tile grid, the gaussian blend and
+the band sink.
+
+- tensor names keep their TAEHV module names (`lighttae.decoder.3.conv.0.weight`,
+  `lighttae.encoder.17.bias`, ...), so a packed file can be read against `taehv.py` one to one
+- 3x3 convs: `F16 [9][OC][IC]` tap major; 1x1 convs: `F16 [OC][IC]`; biases `F32 [OC]`
+- `lighttae.encoder.2.conv.weight` is `F16 [64][64]`: `w[:, :64] + w[:, 64:]`, the first TPool over
+  the four identical frames the encoder is fed
+- `lighttae.encoder.17` carries `(z_raw - wan_mean) / wan_std` folded into its rows and bias
+- `lighttae.dec.latents_mean` / `lighttae.dec.latents_std` are `F32 [16]`, the Wan 2.1 latent
+  statistics the decoder input kernel applies (`z * std + mean`, then `tanh(x / 3) * 3`)
+- a mem-block that runs at T = 1 has a zero past plane: its `conv.0` weight is packed at its full
+  `2 n_in` input width and `KArgsVaeConv2d.w_row` (= `2 n_in`) with `IC` = `n_in` selects the half
+  that is multiplied
+- `KArgsVaeConv2d` gained `w_row`, `apply_relu`, `out_scale`, `out_shift` after `clamp_m1_p1`; all
+  four zero-initialise, so every full-VAE call site keeps its exact behaviour.  `apply_relu` runs
+  between the residual add and the store (LightTAE's mem-block activation), and
+  `out_scale` / `out_shift` add the affine that maps the decoder's `[0,1]` output to `[-1,1]`
+  before `clamp_m1_p1`.
 
 ### DINOv2 blocks 0..17 (prefix `dino.`)
 
